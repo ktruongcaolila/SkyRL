@@ -448,7 +448,9 @@ class MegatronModelWrapper:
         def forward_step(batch_iter, model):
             # Microbatches are held on the host; derive this rank's share there and upload it
             # in one copy just before its forward step.
-            features = self._features(block_sparse=self._fused_lm_head_block_sparse)
+            features = self._features(
+                block_sparse=self._fused_lm_head_block_sparse and self.cfg.fused_lm_head_block_sparse_forward_only
+            )
             microbatch = build_rank_microbatch(next(batch_iter), self._rank_view(model), features).to(
                 torch.cuda.current_device()
             )

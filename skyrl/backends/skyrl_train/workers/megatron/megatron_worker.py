@@ -1021,9 +1021,10 @@ class MegatronWorker:
         routes = experience.rollout_expert_indices if self.enable_router_replay else None
         if scores_only:
             # Sparse scoring and sample-support replay both derive active rows from this mask.
-            reads_loss_mask = (
-                self.enable_sample_support_replay
-                or self.cfg.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+            # Forward-only sparse scoring is opt-in: without the mask the pass stays dense.
+            reads_loss_mask = self.enable_sample_support_replay or (
+                self.cfg.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+                and self.cfg.fused_lm_head_block_sparse_forward_only
             )
             loss = LossTensors(loss_mask=experience.loss_mask if reads_loss_mask else None)
         else:
