@@ -41,6 +41,9 @@ _MAX_SAFE_PATH_NAME_LEN = 160
 _STATE_DIR_NAME = ".skyrl_weight_sync"
 _DEFAULT_CHECKSUM_ALGORITHM = "xxh3-128"
 _DEFAULT_PINNED_STAGING_BYTE_CAP = 32 * 1024**3
+_DEFAULT_PUBLISH_NUM_WORKERS = 32
+# Payload files written/uploaded in the background at once; bounds the host memory they hold.
+_MAX_INFLIGHT_PAYLOAD_UPLOADS = 2
 SUPPORTED_CHECKPOINT_LOAD_FORMATS = frozenset(
     {
         "vllm_fastsafetensors",
@@ -1086,7 +1089,7 @@ class DeltaCheckpointPublisher:
         }
 
     def _num_publish_workers(self) -> int:
-        default = min(8, os.cpu_count() or 1)
+        default = min(_DEFAULT_PUBLISH_NUM_WORKERS, os.cpu_count() or 1)
         return self.publish_num_workers or default
 
     def _publish_executor_for(self, num_workers: int) -> ThreadPoolExecutor:
@@ -1136,6 +1139,10 @@ class DeltaCheckpointPublisher:
         payload_file_idx = 0
         payload_file_bytes = 0
         pending: deque[Future[_TensorPublishResult]] = deque()
+        uploads: deque[Future[None]] = deque()
+        upload_executor = ThreadPoolExecutor(
+            max_workers=_MAX_INFLIGHT_PAYLOAD_UPLOADS, thread_name_prefix="skyrl-delta-upload"
+        )
         skipped_names: set[str] = set()
         t_publish = time.perf_counter()
         stats["source_rank"] = 1.0 if is_source_rank else 0.0
@@ -1143,15 +1150,26 @@ class DeltaCheckpointPublisher:
         def current_payload_file() -> str:
             return f"delta-rank{rank:05d}-file{payload_file_idx:06d}.safetensors"
 
+        def wait_for_upload() -> None:
+            # ``upload_s`` is the time this thread spends blocked on payload uploads.
+            t = time.perf_counter()
+            uploads.popleft().result()
+            stats["upload_s"] += time.perf_counter() - t
+
         def flush_payload_file() -> None:
+            """Write and upload the current payload file in the background."""
             nonlocal payload_tensors, payload_file_idx, payload_file_bytes
             if not payload_tensors:
                 return
-            t = time.perf_counter()
             file_name = current_payload_file()
             staging_dir = self.publish_staging_dir / _version_name(target_version) / f"rank{rank:06d}"
-            _write_tensors_to_uri(payload_tensors, _join_uri(publish_uri, file_name), staging_dir=staging_dir)
-            stats["upload_s"] += time.perf_counter() - t
+            while len(uploads) >= _MAX_INFLIGHT_PAYLOAD_UPLOADS:
+                wait_for_upload()
+            uploads.append(
+                upload_executor.submit(
+                    _write_tensors_to_uri, payload_tensors, _join_uri(publish_uri, file_name), staging_dir
+                )
+            )
             payload_files.append(file_name)
             payload_tensors = {}
             payload_file_idx += 1
@@ -1239,6 +1257,8 @@ class DeltaCheckpointPublisher:
             while pending:
                 drain_one()
             flush_payload_file()
+            while uploads:
+                wait_for_upload()
 
             if skipped_names:
                 logger.warning(
@@ -1247,8 +1267,8 @@ class DeltaCheckpointPublisher:
                     len(skipped_names),
                     sorted(skipped_names)[:10],
                 )
-        except Exception:
-            raise
+        finally:
+            upload_executor.shutdown(wait=True)
 
         self.version = target_version
         stats["publish_s"] = time.perf_counter() - t_publish

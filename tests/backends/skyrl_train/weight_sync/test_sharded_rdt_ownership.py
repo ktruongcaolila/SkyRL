@@ -61,6 +61,8 @@ class TestPpLocalOwnership:
         src._my_ep_rank = 0
         src._demoted = False
         src._verified = True
+        src._stack_ring_on = True  # __init__'s default
+        src._layer_geom = {}
         src._group_stages = []
         src._owned_group_idx = []
         src._pp_geometry = lambda: (pp_size, my_pp)  # type: ignore[method-assign]
@@ -249,7 +251,7 @@ class TestExpertOwnership:
         # these through the bridge's mapping registry and raises if it cannot —
         # there is no synthesized fallback to lean on here.)
         src._expert_names = {
-            layer: [
+            ("model.layers", layer): [
                 name
                 for e in range(ep_size * 2)
                 for name in (
@@ -286,6 +288,15 @@ class TestExpertOwnership:
         assert src._my_ep_rank == 1
         assert owners == [-1, 0, 0, 1, 1, -1, -1]
 
+    def test_each_stack_counts_its_own_experts(self):
+        """An MTP head's ``mtp.layers.0`` is not decoder layer 0, so its two experts split over EP alone."""
+        src = self._stub(ep_size=2, my_ep_rank=0)
+        decoder = [f"model.layers.0.mlp.experts.{e}.up_proj.weight" for e in range(4)]
+        src.__dict__["metadata"] = self._meta_of(
+            decoder + [f"mtp.layers.0.mlp.experts.{e}.up_proj.weight" for e in range(2)]
+        )
+        assert src._name_owner() == [0, 0, 1, 1, 0, 1]
+
     def test_an_expert_count_not_divisible_by_ep_size_raises(self):
         src = self._stub(ep_size=2)
         src.__dict__["metadata"] = self._meta_of([f"model.layers.0.mlp.experts.{e}.up_proj.weight" for e in range(3)])
@@ -315,7 +326,17 @@ class TestExpertOwnership:
         src = self._stub(ep_size=2, my_ep_rank=1)
         fc1 = [_Task(torch.full((2 * F, H), float(10 + i))) for i in range(n_local)]
         fc2 = [_Task(torch.full((H, F), float(20 + i))) for i in range(n_local)]
-        lay = _ExpertLayer(layer=0, fc1=fc1, fc2=fc2, owned=True, n_local=n_local, F=F, H=H, ep_size=2)
+        lay = _ExpertLayer(
+            megatron_index=0,
+            checkpoint_key=("model.layers", 0),
+            fc1=fc1,
+            fc2=fc2,
+            owned=True,
+            n_local=n_local,
+            F=F,
+            H=H,
+            ep_size=2,
+        )
 
         names, tensors = [], []
         src._extend_layer_experts(lay, None, names, tensors)
@@ -351,7 +372,8 @@ class TestExpertOwnership:
         F, H = 3, 2
         src = self._stub(ep_size=2, my_ep_rank=0)
         lay = _ExpertLayer(
-            layer=7,
+            megatron_index=7,
+            checkpoint_key=("model.layers", 7),
             fc1=[_Task(torch.zeros((2 * F, H)))],
             fc2=[_Task(torch.zeros((H, F)))],
             owned=True,
@@ -425,6 +447,94 @@ class TestHeldNamesComposition:
     def test_neither_grain_holds_everything(self):
         names = ["a", "model.layers.0.w", "b"]
         assert self._source(1, 0, names).held_names() is None
+
+
+class _MegatronGroups:
+    """A mocked ``parallel_state`` for stage-local rank ``s`` of a TP/CP/DP
+    trainer with EP experts at ETP1. Megatron's orders: dense ``tp-cp-dp`` (the
+    DP×CP group holds identical dense weights), expert ``ep-edp``, model-parallel
+    axes innermost; EDP = stage world / EP."""
+
+    def __init__(self, s, *, dp, tp=1, cp=1, ep=1, edp_rank_shift=0, uninitialized=False):
+        self.world = tp * cp * dp
+        self.dp, self.dp_rank = dp * cp, s // tp
+        self.edp, self.edp_rank = self.world // ep, (s // ep + edp_rank_shift) % (self.world // ep)
+        if uninitialized:  # what Megatron returns before initialize_model_parallel
+            self.dp = self.dp_rank = self.edp = self.edp_rank = 0
+
+    def get_data_parallel_world_size(self, with_context_parallel=True, with_gtp_remat=True):
+        assert with_context_parallel and not with_gtp_remat, "copies count the replicate DP×CP group"
+        return self.dp
+
+    def get_data_parallel_rank(self, with_context_parallel=True, with_gtp_remat=True):
+        assert with_context_parallel and not with_gtp_remat, "copies count the replicate DP×CP group"
+        return self.dp_rank
+
+    def get_expert_data_parallel_world_size(self, with_gtp_remat=True):
+        assert not with_gtp_remat, "copies count the replicate expert DP"
+        return self.edp
+
+    def get_expert_data_parallel_rank(self, with_gtp_remat=True):
+        assert not with_gtp_remat, "copies count the replicate expert DP"
+        return self.edp_rank
+
+
+class TestMegatronTrainerCopy:
+    """``MegatronStackedWeightSource.trainer_copy()``: the disjoint full model copies
+    of a Megatron layout, read off a mocked ``parallel_state``."""
+
+    @staticmethod
+    def _copy(monkeypatch, groups):
+        import sys
+        import types
+
+        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.rdt_send import (
+            MegatronStackedWeightSource,
+        )
+
+        core = types.ModuleType("megatron.core")
+        core.parallel_state = groups  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "megatron.core", core)
+        return MegatronStackedWeightSource.__new__(MegatronStackedWeightSource).trainer_copy()
+
+    @pytest.mark.parametrize(
+        "dp,tp,cp,ep,num_copies",
+        [
+            # GLM-5.3 1024: TP1/CP16/EP16 at DP6. EDP = 96/16 = 6 < DP×CP = 96.
+            (6, 1, 16, 16, 6),
+            # DP16/EP8/TP1: EDP = 16/8 = 2 < DP×CP = 16, so a copy spans 8 DP ranks.
+            (16, 1, 1, 8, 2),
+            # Dense DP4/TP2/CP2: EDP = 16 > DP×CP = 8, so every TP group is a copy.
+            (4, 2, 2, 1, 8),
+            # Counts need not divide. TP3/DP2 with EP2: EDP = 3 > DP×CP = 2; a
+            # TP group of 3 still spans both EP ranks.
+            (2, 3, 1, 2, 2),
+            # TP2/DP3 with EP3: EDP = 2 < DP×CP = 3; an EP group of 3 still spans both TP ranks.
+            (3, 2, 1, 3, 2),
+        ],
+    )
+    def test_copies(self, monkeypatch, dp, tp, cp, ep, num_copies):
+        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (
+            TrainerCopy,
+        )
+
+        world = tp * cp * dp
+        got = [self._copy(monkeypatch, _MegatronGroups(s, dp=dp, tp=tp, cp=cp, ep=ep)) for s in range(world)]
+        assert got == [TrainerCopy(s * num_copies // world, num_copies) for s in range(world)]
+        # Each copy holds every TP shard and every expert shard (CP ranks hold the same weights).
+        for k in range(num_copies):
+            ranks = [s for s in range(world) if got[s].copy_rank == k]
+            assert {s % tp for s in ranks} == set(range(tp))
+            assert {s % ep for s in ranks} == set(range(ep))
+
+    def test_equal_counts_with_disagreeing_ranks_raise(self, monkeypatch):
+        groups = _MegatronGroups(0, dp=6, edp_rank_shift=1)  # DP×CP = EDP = 6
+        with pytest.raises(RuntimeError, match="both have 6 copies, but this rank is DP rank 0 and expert-DP rank 1"):
+            self._copy(monkeypatch, groups)
+
+    def test_uninitialized_parallel_state_raises(self, monkeypatch):
+        with pytest.raises(RuntimeError, match=r"not initialized \(dp=0, expert dp=0\)"):
+            self._copy(monkeypatch, _MegatronGroups(0, dp=4, uninitialized=True))
 
 
 class TestStampedYieldValidation:
@@ -561,3 +671,22 @@ class TestQkvIndexDeviceCtx:
         assert pm.split_qkv_weights is before
         assert torch.arange is real_arange
         assert torch.arange(3).device.type == "cpu"
+
+
+@pytest.mark.megatron
+class TestSkipPpBroadcast:
+    """megatron-bridge's ``MegatronParamMapping.skip_pp_broadcast()`` makes each stage export only its own tasks, with
+    no PP broadcast. A task the stage has no module for must be skipped there, not fail: megatron-bridge clears
+    the module of the MTP stage's copy of the input embedding so that it is exported once, from the first stage.
+    If that task raises, only the MTP stage falls back to the plain source, and the stages then meet in
+    different PP collectives and unpickle each other's payloads."""
+
+    def test_a_task_without_a_local_module_is_skipped(self):
+        from megatron.bridge.models.conversion.param_mapping import (
+            AutoMapping,
+            MegatronParamMapping,
+        )
+
+        mapping = AutoMapping(megatron_param="embedding.word_embeddings.weight", hf_param="model.embed_tokens.weight")
+        with MegatronParamMapping.skip_pp_broadcast():
+            assert mapping.megatron_to_hf(None, None) == {}

@@ -10,6 +10,7 @@ from safetensors.torch import save_file
 
 from skyrl.backends.skyrl_train.weight_sync.delta.checkpoint import (
     _MANIFEST_NAME,
+    _MAX_INFLIGHT_PAYLOAD_UPLOADS,
     _MAX_SAFE_PATH_NAME_LEN,
     CheckpointIndex,
     DeltaCheckpointPublisher,
@@ -299,6 +300,60 @@ def test_delta_checkpoint_splits_payload_files_by_size(tmp_path):
         manifest = json.load(f)
     assert update_info["target_version"] == 1
     assert len(manifest["payload_files"]) == 2
+
+
+def test_delta_checkpoint_background_uploads_roundtrip_many_payload_files(tmp_path):
+    """More payload files than ``_MAX_INFLIGHT_PAYLOAD_UPLOADS``: every file is uploaded and fetched back."""
+    names = [f"layer{i}.weight" for i in range(6)]
+    base_tensors = {name: torch.zeros(256, dtype=torch.bfloat16) for name in names}
+    updated_tensors = {name: torch.arange(256, dtype=torch.bfloat16) + i for i, name in enumerate(names)}
+    base_dir = tmp_path / "base"
+    receiver_dir = tmp_path / "receiver"
+    _write_checkpoint(base_dir, base_tensors)
+
+    publisher = DeltaCheckpointPublisher(
+        base_model_path=str(base_dir),
+        sync_dir=str(tmp_path / "sync"),
+        publish_staging_dir=str(tmp_path / "staging_dir"),
+        max_file_size_in_gb=1e-9,
+        publish_num_workers=4,
+    )
+    update_info = publisher.publish(publisher.create_delta_files(_source(updated_tensors)))
+
+    with open(tmp_path / "sync" / "delta-00000001" / "manifest.json", encoding="utf-8") as f:
+        manifest = json.load(f)
+    assert len(manifest["payload_files"]) == len(names) > _MAX_INFLIGHT_PAYLOAD_UPLOADS
+    assert {t["payload_file"] for t in manifest["tensors"]} == set(manifest["payload_files"])
+
+    store = LocalCheckpointStore(base_model_path=str(base_dir), local_checkpoint_dir=str(receiver_dir))
+    store.fetch(target_version=1, uri=update_info["uri"])
+    received = _store_tensors(store)
+    for name in names:
+        assert torch.equal(received[name], updated_tensors[name])
+
+
+def test_delta_checkpoint_background_upload_failure_fails_publish(tmp_path, monkeypatch):
+    base_tensors = {f"layer{i}.weight": torch.zeros(64, dtype=torch.bfloat16) for i in range(4)}
+    updated_tensors = {name: torch.ones(64, dtype=torch.bfloat16) for name in base_tensors}
+    base_dir = tmp_path / "base"
+    _write_checkpoint(base_dir, base_tensors)
+    publisher = DeltaCheckpointPublisher(
+        base_model_path=str(base_dir),
+        sync_dir=str(tmp_path / "sync"),
+        publish_staging_dir=str(tmp_path / "staging_dir"),
+        max_file_size_in_gb=1e-9,
+    )
+
+    def failing_write(tensors, uri, staging_dir=None):
+        raise RuntimeError(f"upload failed: {uri}")
+
+    monkeypatch.setattr(
+        "skyrl.backends.skyrl_train.weight_sync.delta.checkpoint._write_tensors_to_uri",
+        failing_write,
+    )
+    with pytest.raises(RuntimeError, match="upload failed"):
+        publisher.create_delta_files(_source(updated_tensors))
+    assert publisher.version == 0
 
 
 def test_delta_checkpoint_skips_missing_lm_head_when_checkpoint_ties_embeddings(tmp_path):

@@ -12,7 +12,7 @@ import os
 import typing
 from abc import ABC
 from dataclasses import asdict, dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Type, TypeVar, Union
 
 import yaml
@@ -551,6 +551,31 @@ DEFAULT_TRANSFORMER_CONFIG_KWARGS = {
 }
 
 
+class MTPLossType(StrEnum):
+    """What the MTP draft heads are trained against (``trainer.mtp.loss_type``). Both are cross-entropies of the
+    draft head's next-token prediction; they differ in the target.
+
+    ``DISTRIBUTION``: the policy's own detached next-token distribution at each position (soft labels,
+    distillation). Its teacher is the full main logits, so it requires CP=1, PP=1 and no fused LM head.
+
+    ``HARD_LABEL``: the token the policy actually generated at that position (one hard label per generated token,
+    the heads' pretraining objective), a sample from the same sampler that verifies the drafts. It is scored
+    through the detached output layer on the policy's packed / CP-aware / fused-LM-head log-prob path, so it also
+    runs with CP, PP and, on a GPTModel, the fused LM head (HybridModel does not support it with MTP).
+
+    Both are a token mean over the whole mini-batch (see ``MegatronConfig.mtp_loss_weight``). For now both train
+    only the MTP heads, as Megatron's ``process_mtp_loss`` does with ``mtp_detach_heads=True``: the trunk,
+    embedding and output layer are detached, so the draft loss never changes the policy's update. Megatron's
+    default also trains those shared layers with the MTP loss.
+    """
+
+    DISTRIBUTION = "distribution"
+    HARD_LABEL = "hard_label"
+
+
+MTP_LOSS_TYPES = tuple(loss_type.value for loss_type in MTPLossType)
+
+
 @dataclass
 class QatRoundingConfig(BaseConfig):
     """How the trainer's QAT rounds one quantized tensor class (``expert_nvfp4``'s routed-expert weights or inputs, or
@@ -692,6 +717,8 @@ class MegatronConfig(BaseConfig):
     )
     """Pass-through kwargs for Megatron's ``TransformerConfig``:
     https://github.com/NVIDIA/Megatron-LM/blob/core_r0.13.0/megatron/core/transformer/transformer_config.py
+    Each key must be a field of ``TransformerConfig`` or of the model's Megatron-Bridge provider
+    (e.g. ``should_pad_vocab``); any other key raises an error when the model is built.
     Also the place to put HuggingFace config overrides (e.g. ``rope_parameters``) for the Megatron
     backend, where FSDP would use ``model_config_kwargs``.
 
@@ -807,18 +834,23 @@ class MegatronConfig(BaseConfig):
     (``num_nextn_predict_layers``); an int overrides it (``0`` force-disables MTP). Active heads are
     trained with the decoupled draft loss and synced to vLLM for speculative decoding."""
     mtp_loss_weight: float = 0.1
-    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is fully
-    decoupled: trunk, re-embedding, output weight and teacher are all detached, so its gradient
-    reaches only the ``.mtp.`` head params. Only used when MTP heads are active."""
+    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean
+    over the whole mini-batch (every microbatch and DP rank; per depth, then averaged over depths), so each
+    token weighs the same however the mini-batch is split into microbatches. It is fully decoupled: trunk,
+    re-embedding, output weight and teacher are all detached, so its gradient reaches only the ``.mtp.``
+    head params. Only used when MTP heads are active."""
     mtp_loss_chunk_size: Optional[int] = 1024
-    """Sequence-chunk size for the draft loss, with gradient checkpointing, to bound peak memory at
-    large vocab (e.g. Qwen3.5's 248K, where the full-sequence softmax OOMs). Numerically identical to
-    no chunking. ``None`` disables it; ignored when ``mtp_loss_topk`` is set."""
+    """Sequence-chunk size for the draft loss, to bound peak memory at large vocab (e.g. Qwen3.5's 248K,
+    where the full-sequence softmax OOMs). ``"distribution"`` checkpoints each chunk of its full-vocab soft
+    cross-entropy (ignored when ``mtp_loss_topk`` is set); ``"hard_label"`` chunks its log-prob computation.
+    Numerically identical to no chunking. ``None`` disables it."""
     mtp_loss_topk: Optional[int] = None
     """If set, use a top-k approximation of the soft-CE draft loss: distill only the teacher's top-k
     tokens (renormalized), ``O(seq*k)`` memory instead of ``O(seq*vocab)`` -- fits at large vocab
     without fragmentation. Reconciled across the TP group, so it scales to any parallel size.
-    ``None`` uses the exact full-vocab loss. Typical: 64-128."""
+    ``None`` uses the exact full-vocab loss. Typical: 64-128. Ignored when ``mtp_loss_type="hard_label"``."""
+    mtp_loss_type: str = MTPLossType.HARD_LABEL.value
+    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``."""
     async_dist_ckpt_save: bool = False
     """Write the torch_dist checkpoint from a background process so training resumes
     immediately; the pending write is finalized at the next checkpoint and at shutdown.
@@ -1352,10 +1384,23 @@ class FullyAsyncConfig(BaseConfig):
     """Indicates whether fully async training is enabled"""
     max_staleness_steps: int = 4
     """Maximum off-policy steps allowed. If a trajectory group is scheduled at step *i* and trained at step *j*,
-    then ``j - i <= max_staleness_steps``. Larger values increase throughput but also off-policy-ness."""
+    then ``j - i <= max_staleness_steps``. Larger values increase throughput but also off-policy-ness.
+
+    The colocated partial-rollout trainer also uses this field for admission. At most
+    ``max(num_parallel_generation_workers, policy_mini_batch_size * (max_staleness_steps + 1))`` groups
+    are not yet trained on. When ``policy_mini_batch_size * (max_staleness_steps + 1)`` is at most
+    ``num_parallel_generation_workers`` (always true for ``0``), a finished group holds its slot until
+    the step that trains on it. When it is larger, a finished group frees its slot at once. That trainer
+    sets no limit on the number of policy versions that generate one trajectory, so it does not guarantee
+    ``j - i <= max_staleness_steps``."""
     num_parallel_generation_workers: int = 768
     """Number of generation workers to spawn. Should be >= ``policy_mini_batch_size`` and
-    <= ``policy_mini_batch_size * (max_staleness_steps + 1)``."""
+    <= ``policy_mini_batch_size * (max_staleness_steps + 1)``.
+
+    For the colocated partial-rollout trainer, this is the number of groups in flight. It must be
+    >= ``policy_mini_batch_size``, and the upper bound does not apply: each step trains on the first
+    ``policy_mini_batch_size`` groups to finish, and the rest stay paused through training and resume
+    under the next policy version."""
     sample_full_batch: bool = False
     """Requires ``zero_variance_filter=True``. Drop zero-variance groups and keep pulling until the
     mini-batch is full of non-zero-variance groups (async-native DAPO ``dynamic_sampling="filter"``).
@@ -1366,6 +1411,11 @@ class FullyAsyncConfig(BaseConfig):
     """Whether or not to clear the KV cache on weight sync. Defaults to False.
     If False, we reuse KV cache from stale policies during generation
     (avoids recomputation at the cost of using slightly stale KV cache).
+
+    The colocated partial-rollout trainer keeps the in-flight requests paused in the inference engines
+    during training. With ``False``, it copies the KV cache to host memory for the training phase and
+    restores it, so the host needs memory for the KV pools of all inference engines. With ``True``, it
+    discards the KV cache, and the inference engines prefill the paused requests again.
     """
 
     # --- Trainer simulation (no real trainer components) ---
@@ -1465,7 +1515,7 @@ class DeltaWeightSyncConfig(BaseConfig):
 
     publish_num_workers: Optional[int] = None
     """Number of trainer-side worker threads used to compute and compress delta payloads.
-    If unset, the publisher uses ``min(8, os.cpu_count())``."""
+    If unset, the publisher uses ``min(32, os.cpu_count())``."""
 
     checkpoint_load_format: Literal["vllm_multi_thread_safetensors", "vllm_fastsafetensors"] = (
         "vllm_multi_thread_safetensors"
@@ -1787,7 +1837,21 @@ class MTPConfig(BaseConfig):
     checkpoints (Qwen3.5/Qwen3-Next/DeepSeek-V3) reuse the one head autoregressively at depths > 1;
     expect acceptance to decay with depth (the head is trained at depth 1)."""
     loss_weight: float = 0.1
-    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``."""
+    """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean over
+    the whole mini-batch. See ``MegatronConfig.mtp_loss_weight``."""
+    loss_type: str = MTPLossType.HARD_LABEL.value
+    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``."""
+    lr: Optional[float] = None
+    """Peak learning rate of the MTP heads, in their own Megatron optimizer parameter group; ``None`` uses the
+    policy's ``optimizer_config.lr``. The group follows the policy's schedule, with ``min_lr`` at the policy's
+    ``min_lr / lr`` ratio. At an RL lr such as 1e-6 a pretrained head barely moves (Adam moves each weight by
+    about the lr per step), so a head that should track the policy usually needs a larger one."""
+
+    def __post_init__(self) -> None:
+        if self.loss_type not in MTP_LOSS_TYPES:
+            raise ValueError(f"trainer.mtp.loss_type must be one of {MTP_LOSS_TYPES}, got {self.loss_type!r}.")
+        if self.lr is not None and self.lr <= 0:
+            raise ValueError(f"trainer.mtp.lr must be > 0, got {self.lr}")
 
 
 # ---------------------------------------------------------------------------
