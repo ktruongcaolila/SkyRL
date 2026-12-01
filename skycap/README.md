@@ -52,6 +52,11 @@ parser. Replies then match that server's: the completion's own text as
 turn back unchanged, and a thinking model's history stays one path. With parsed
 replies, every replayed turn would lose its thinking and fork the graph.
 
+`--chat-template-kwargs` (a JSON object) passes options to the model's chat
+template on every render, the same ones `apply_chat_template` takes, e.g.
+`'{"reasoning_effort": 0.9}'`. The harness can't set them per call: skycap, not
+the engine, renders the prompt.
+
 ### Images
 
 A vision-language model's messages carry images as OpenAI `image_url` content
@@ -87,10 +92,22 @@ Chat Completions (`/chat/completions`) and Responses (`/responses`), the API
 Codex speaks. Text mode forwards a call to the same path on the upstream. In
 token mode, Responses items are regrouped into chat-template turns by vLLM's
 rule and the reply goes back as items (`skycap.dialects.openai_responses`);
-`--use-raw-content` is refused there, since a Responses client acts only on
-parsed items. A `developer` message is folded into the leading `system` message
-when the tokenizer's chat template has no such role, as vLLM does, for either
-API. Each call records its API as `calls[].dialect`.
+`--use-raw-content` doesn't apply there: a Responses client acts only on parsed
+items and replays reasoning as its own item, so it always gets parsed replies.
+A `developer` message is folded into the leading `system` message when the
+tokenizer's chat template has no such role, as vLLM does, for either API. Each
+call records its API as `calls[].dialect`.
+
+Responses serves function tools and custom tools, whose input is one raw
+string (Codex's `apply_patch`). In token mode a custom tool is shown to the
+model with vLLM's shim, a function of one string parameter, `input`. A grammar
+on the tool is appended to its description as text and is not enforced while
+sampling. vLLM v0.33.0 refuses custom tools with a grammar, so a real vLLM
+Responses server can't serve Codex's `apply_patch`, and a prompt with one has
+no vLLM counterpart. The model's call goes back as a `custom_tool_call`, and
+arguments that aren't `{"input": "<text>"}` go back as they are, for the client
+to answer with its own error. Other tool types (`web_search`, namespaces) are
+refused.
 
 A reply cut off at its token limit goes back as the API defines it,
 `status: "incomplete"` with reason `max_output_tokens`, and is recorded with
@@ -215,6 +232,12 @@ server's process: it stops when that process exits, however it exits.
 The timeouts around it (starting the server with an exposure, the cloudflared
 download, how long a stop waits for an exposure that is still opening) are
 environment variables, listed with their defaults in `skycap/env_vars.py`.
+
+The embedding process can also finish a trajectory itself, getting its samples
+without a JSON round trip: `service.finish(trajectory_id, {"reward": 1.0})`
+answers as `POST /trajectories/{id}/finish` does. A `CapturePool` subclass that
+overrides `finish(trajectory, annotations)` keeps `pool.trajectory()`'s
+always-finish behaviour while finishing that way.
 
 ## Capture a rollout
 

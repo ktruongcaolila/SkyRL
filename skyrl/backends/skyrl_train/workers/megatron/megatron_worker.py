@@ -62,6 +62,10 @@ from skyrl.backends.skyrl_train.distributed.megatron.quantization_utils import (
     validate_fp8_exclude_modules_matched,
     validate_mxfp8_gdn_tp_alignment,
 )
+from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
+    HostMicrobatch,
+    LossTensors,
+)
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     SKYRL_LORA_ADAPTER_NAME,
 )
@@ -86,6 +90,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_hybrid_indexer import
 from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_index_share import (
     patch_dsa_index_share,
 )
+from skyrl.backends.skyrl_train.patches.megatron.patch_mtp_roll_allgather import (
+    apply_mtp_roll_allgather_patch,
+)
 from skyrl.backends.skyrl_train.patches.megatron.patch_packed_per_expert_sharded_state_dict import (
     apply_packed_per_expert_sharded_state_dict_patch,
 )
@@ -105,21 +112,18 @@ from skyrl.backends.skyrl_train.patches.te.patch_fa2_head_dim import (
     patch_fa2_head_dim_allowlist,
 )
 from skyrl.backends.skyrl_train.training_batch import (
-    PACKED_BATCH_FIELD_TYPES,
-    TensorList,
     TrainingInputBatch,
     TrainingOutputBatch,
-    append_packed_field_padding,
-    append_tensor_list_padding,
-    packed_dummy_row_segments,
 )
 from skyrl.backends.skyrl_train.utils.lora_targets import (
     check_lora_group_flags,
     check_megatron_lora_group_support,
     megatron_all_linear_target_modules,
 )
+from skyrl.backends.skyrl_train.utils.loss_normalization import (
+    MinibatchLossNormalization,
+)
 from skyrl.backends.skyrl_train.utils.profiler import build_profiler_from_policy_cfg
-from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
 from skyrl.backends.skyrl_train.weight_sync import (
     LoraLoadRequest,
     get_transfer_strategy,
@@ -155,6 +159,7 @@ from skyrl.backends.skyrl_train.workers.worker_utils import (
 from skyrl.env_vars import SKYRL_MEGATRON_RANDOM_INIT, SKYRL_WORKER_NCCL_TIMEOUT_IN_S
 from skyrl.tinker import types
 from skyrl.train.config.config import MegatronDDPConfig, get_config_as_dict
+from skyrl.train.dataset.replay_buffer import Experience
 from skyrl.train.utils.utils import update_model_config
 from skyrl.utils.tok import get_tokenizer
 
@@ -289,6 +294,61 @@ class MegatronWorker:
             )
         return fq.bf16_base_path or None
 
+    def _maybe_setup_expert_nvfp4(self) -> None:
+        """``expert_nvfp4``: round this worker's routed-expert GEMMs to the rollouts' NVFP4 grid
+        (``quantization/expert_nvfp4.py``).
+
+        Reads the *policy's* ``megatron_config`` (the ref mirrors it, keeping the KL anchor in the same weight
+        space). Runs after model construction, so the registered parameters are the final (DDP-wrapped) ones.
+        """
+        mc = self.cfg.policy.megatron_config
+        self._expert_nvfp4_cache_flush_pending = mc.expert_nvfp4
+        if not mc.expert_nvfp4:
+            return
+        if not self.cfg.bf16:
+            raise ValueError("expert_nvfp4 needs bf16=True: TE's grouped GEMM must receive the bf16 parameters")
+        from skyrl.backends.skyrl_train.distributed.megatron.quantization_utils import (
+            resolve_text_config,
+        )
+        from skyrl.backends.skyrl_train.weight_sync.nvfp4 import nvfp4_bf16_layers
+        from skyrl.backends.skyrl_train.workers.megatron.quantization.expert_nvfp4 import (
+            block_scale_name,
+            install_expert_nvfp4,
+        )
+
+        hf = resolve_text_config(self.strategy.hf_config)
+        weights, inputs = mc.expert_nvfp4_weight_rounding, mc.expert_nvfp4_activation_rounding
+        install_expert_nvfp4(
+            self.actor_module,
+            mc.expert_nvfp4_mode,
+            block_scale_name(weights.four_over_six),
+            block_scale_name(inputs.four_over_six),
+            nvfp4_bf16_layers(hf.num_hidden_layers, mc),
+            weight_stochastic=weights.stochastic_rounding,
+            activation_stochastic=inputs.stochastic_rounding,
+            seed=self.cfg.seed,
+        )
+
+    def _maybe_setup_kv_cache_qat(self) -> None:
+        """``kv_cache_qat``: this worker's absorbed-MLA attention reads the rollouts' dequantized KV cache rows
+        (``quantization.fake_kv_cache_qat``). Reads the *policy's* ``megatron_config``; the ref mirrors it."""
+        mc = self.cfg.policy.megatron_config
+        if not mc.kv_cache_qat:
+            return
+        from skyrl.backends.skyrl_train.workers.megatron.quantization.fake_kv_cache_qat import (
+            absorbed_mla_attentions,
+            check_kv_cache_qat_config,
+            install_kv_cache_qat,
+        )
+
+        attentions = absorbed_mla_attentions(self.actor_module)
+        if not attentions:
+            raise ValueError("kv_cache_qat needs absorbed-MLA (DSA) attention; this model has none")
+        check_kv_cache_qat_config(attentions[0].config)
+        rounding = mc.kv_cache_qat_rounding
+        install_kv_cache_qat(mc.kv_cache_qat_format, bool(rounding.four_over_six), rounding.stochastic_rounding)
+        logger.info(f"KV cache QAT: rank {self._rank}, {len(attentions)} attention layers, {mc.kv_cache_qat_format}.")
+
     def init_configs(
         self,
         model_path,
@@ -417,22 +477,6 @@ class MegatronWorker:
             provider.mtp_num_layers = None
             _clear_mtp_hybrid_pattern(provider)
 
-        # Workaround for megatron-bridge CONFIG_MAPPING dropping None values:
-        # MLA models like Moonlight-16B have q_lora_rank=None (no Q compression),
-        # but CONFIG_MAPPING skips None so the MCoreMLATransformerConfig default
-        # (512) is used instead, causing the wrong model architecture to be built.
-        # see: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c8eb587c5fd43163dbcd9c40980225b3fe1981f8/src/megatron/bridge/recipes/moonlight/moonlight_16b.py#L60
-        if hasattr(provider, "q_lora_rank") and hasattr(hf_config, "q_lora_rank"):
-            provider.q_lora_rank = hf_config.q_lora_rank
-
-        # Workaround for transformers v5 moving rope_theta into rope_parameters
-        # (previously it was a top-level config attribute). megatron-bridge's
-        # CONFIG_MAPPING reads config.rope_theta which no longer exists in v5,
-        # causing it to fall back to the default rotary_base of 10000.
-        rope_params = getattr(hf_config, "rope_parameters", None) or getattr(hf_config, "rope_scaling", None)
-        if isinstance(rope_params, dict) and "rope_theta" in rope_params:
-            provider.rotary_base = rope_params["rope_theta"]
-
         provider.tensor_model_parallel_size = megatron_config.tensor_model_parallel_size
         provider.pipeline_model_parallel_size = megatron_config.pipeline_model_parallel_size
         provider.pipeline_dtype = torch.bfloat16 if bf16 else torch.float32
@@ -467,6 +511,17 @@ class MegatronWorker:
         elif megatron_config.fp8_exclude_modules:
             provider.quant_recipe = RecipeConfig.from_config_dict(
                 fp8_exclude_recipe(list(megatron_config.fp8_exclude_modules))
+            )
+
+        # The provider is a dataclass, so setattr accepts any name: a key that is neither one of its fields
+        # nor an attribute its bridge set would be stored and never read.
+        provider_settings = {f.name for f in dataclasses.fields(provider)} | set(vars(provider))
+        unknown = sorted(set(transformer_config_kwargs) - provider_settings)
+        if unknown:
+            raise ValueError(
+                f"megatron_config.transformer_config_kwargs sets {unknown}, which {type(provider).__name__} "
+                "does not have, so Megatron would ignore them. Keys must be fields of Megatron's "
+                "TransformerConfig or of this model's provider."
             )
 
         # Apply any additional transformer config kwargs (can override the above).
@@ -865,58 +920,28 @@ class MegatronWorker:
         else:
             microbatch_iterator = None
 
-        # Build micro-batch dicts expected by policy.forward_mini_batch
-        micro_dicts = []
-
         if microbatch_iterator is not None:
             micro_batches = microbatch_iterator
         else:
             micro_batches = data.chunk(self.cfg.micro_forward_batch_size_per_gpu)
-
-        for micro in micro_batches:
-            attention_mask = micro["attention_mask"]
-            position_ids = attention_mask.long().cumsum(-1) - 1
-            position_ids.masked_fill_(attention_mask == 0, 0)
-            rollout_expert_indices = micro.get("rollout_expert_indices")
-
-            vlm_inputs = {}
-            if micro.get("pixel_values") is not None:
-                vlm_inputs["pixel_values"] = micro.get("pixel_values")
-            if micro.get("image_grid_thw") is not None:
-                vlm_inputs["image_grid_thw"] = micro.get("image_grid_thw")
-
-            micro_dicts.append(
-                {
-                    "sequences": micro["sequences"],
-                    "attention_mask": attention_mask,
-                    "position_ids": position_ids,
-                    "num_actions": micro.metadata["response_length"],
-                    "rollout_expert_indices": (rollout_expert_indices if self.enable_router_replay else None),
-                    "router_padding_mask": micro.get("router_padding_mask") if self.enable_router_replay else None,
-                    SAMPLE_SUPPORT_FIELD: (
-                        micro.get(SAMPLE_SUPPORT_FIELD) if self.enable_sample_support_replay else None
-                    ),
-                    # The support scorer validates loss-active targets against captured support.
-                    "loss_mask": micro.get("loss_mask") if self.enable_sample_support_replay else None,
-                    "sub_seq_lengths": micro.get("sub_seq_lengths"),
-                    **vlm_inputs,
-                }
-            )
+        host_microbatches = [
+            self._host_microbatch(BaseBatchIterator.batch_to_experience(micro), scores_only=True)
+            for micro in micro_batches
+        ]
 
         if use_token_batching:
             # Pad microbatches to uniform batch size for Megatron compatibility
-            max_micro_bsz = max(m["sequences"].shape[0] for m in micro_dicts) if micro_dicts else 1
-            for i, m in enumerate(micro_dicts):
-                micro_dicts[i] = self._pad_microbatch_to_size(m, max_micro_bsz)
+            max_micro_bsz = max(m.batch_size for m in host_microbatches) if host_microbatches else 1
+            host_microbatches = [m.padded(max_micro_bsz) for m in host_microbatches]
             mbs = max_micro_bsz
         else:
-            mbs = micro_dicts[0]["sequences"].shape[0] if micro_dicts else 1
+            mbs = host_microbatches[0].batch_size if host_microbatches else 1
 
         self.model.eval()
-        seq_len = micro_dicts[0]["sequences"].shape[1]
+        seq_len = host_microbatches[0].sequences.shape[1]
         with torch.no_grad():
             log_probs = self.model.forward(
-                micro_batches=micro_dicts,
+                micro_batches=host_microbatches,
                 seq_len=seq_len,
                 micro_batch_size=mbs,
                 temperature=self.cfg.algorithm.temperature,
@@ -930,7 +955,7 @@ class MegatronWorker:
             output.metadata = data.metadata
             # The output from Megatron is concatenated across microbatches.
             # We need to extract only the real (non-padded) samples and reorder.
-            output = self._reorder_megatron_forward_output(output, microbatch_iterator, micro_dicts, mbs)
+            output = self._reorder_megatron_forward_output(output, microbatch_iterator, mbs)
         else:
             output = TrainingOutputBatch({"output": log_probs})
             output.metadata = data.metadata
@@ -938,7 +963,7 @@ class MegatronWorker:
         return output["output"]
 
     def _reorder_megatron_forward_output(
-        self, output: TrainingOutputBatch, microbatch_iterator, micro_dicts, padded_mbs
+        self, output: TrainingOutputBatch, microbatch_iterator, padded_mbs
     ) -> TrainingOutputBatch:
         """Reorder forward output from token-based microbatching back to original sample order."""
         if not isinstance(microbatch_iterator, TokenBasedBatchIterator):
@@ -970,70 +995,53 @@ class MegatronWorker:
         result.metadata = output.metadata
         return result
 
-    def _pad_microbatch_to_size(self, micro_dict: dict, target_batch_size: int) -> dict:
-        """Pad a forward or forward_backward micro-batch dict to target_batch_size with dummy samples.
+    def _host_microbatch(
+        self,
+        experience: Experience,
+        loss_normalization: Optional[MinibatchLossNormalization] = None,
+        *,
+        scores_only: bool = False,
+    ) -> HostMicrobatch:
+        """The host microbatch of ``experience``'s rows, from which the model wrapper builds each rank's part.
 
-        Padded samples have loss_mask/response_mask=0 so they don't contribute to the loss
-        (forward micro-batches carry neither key, so this is inert there). This is needed
-        because Megatron's forward_backward_func requires uniform micro_batch_size across all
-        microbatches (especially with PP > 1). Scalar keys (``num_actions``,
-        ``num_microbatches``, ``num_real_microbatches``) are passed through unchanged.
-        Ragged per-sample fields carried as a ``TensorList`` (``sub_seq_lengths``,
-        ``pixel_values``, ``image_grid_thw``) grow by ``append_tensor_list_padding``.
-
-        Defined on the base worker so the shared ``_forward_logprobs`` path works for
-        policy, ref, and critic workers alike.
+        ``scores_only`` (a logprob forward) carries no loss input but the loss mask, and that only where
+        scoring reads it. Defined on the base worker, so policy, ref and critic workers share it.
         """
-        current_bsz = micro_dict["sequences"].shape[0]
-        if current_bsz >= target_batch_size:
-            return micro_dict
-
-        pad_count = target_batch_size - current_bsz
-        device = micro_dict["sequences"].device
-
-        padded = {}
-        for key, value in micro_dict.items():
-            if key in ("num_actions", "num_microbatches", "num_real_microbatches"):
-                padded[key] = value
-                continue
-            if value is None:
-                padded[key] = None
-                continue
-            if isinstance(value, PACKED_BATCH_FIELD_TYPES):
-                # Per-token fields cover the dummy attended token; response fields do not.
-                padded[key] = append_packed_field_padding(
-                    key, value, segment_lengths=packed_dummy_row_segments(key, pad_count)
-                )
-                continue
-            if isinstance(value, torch.Tensor):
-                if key == "loss_mask":
-                    # Pad with zeros so padded samples don't contribute to loss
-                    pad_tensor = torch.zeros((pad_count, *value.shape[1:]), dtype=value.dtype, device=device)
-                elif key == "attention_mask":
-                    # Give each dummy row a single valid token, so the row is non-degenerate:
-                    # it avoids a fully-masked row (NaN in dense attention's softmax) and a
-                    # zero-length cu_seqlens segment (rejected by the packed/THD kernel).
-                    # The row is still excluded from the loss via loss_mask/response_mask=0.
-                    pad_tensor = torch.zeros((pad_count, *value.shape[1:]), dtype=value.dtype, device=device)
-                    pad_tensor[:, 0] = 1
-                elif key == "position_ids":
-                    # position_ids for padded samples
-                    seq_len = value.shape[1]
-                    pad_tensor = torch.arange(seq_len, device=device).unsqueeze(0).expand(pad_count, -1)
-                elif key == "router_padding_mask":
-                    pad_tensor = torch.ones((pad_count, *value.shape[1:]), dtype=torch.bool, device=device)
-                elif key == "response_mask":
-                    # response_mask should be zeros for padded samples
-                    pad_tensor = torch.zeros((pad_count, *value.shape[1:]), dtype=value.dtype, device=device)
-                else:
-                    pad_tensor = torch.zeros((pad_count, *value.shape[1:]), dtype=value.dtype, device=device)
-                padded[key] = torch.cat([value, pad_tensor], dim=0)
-            elif isinstance(value, TensorList):
-                padded[key] = append_tensor_list_padding(key, value, pad_count)
-            else:
-                padded[key] = value
-
-        return padded
+        attention_mask = experience.attention_mask
+        position_ids = attention_mask.long().cumsum(-1) - 1
+        position_ids.masked_fill_(attention_mask == 0, 0)
+        # Keep the compact rollout dtype (uint8/int16) while micro-batches stage on the
+        # host: build_rank_microbatch selects this rank's rows/slots, and the upload widens to int32.
+        routes = experience.rollout_expert_indices if self.enable_router_replay else None
+        if scores_only:
+            # Sample-support replay validates loss-active targets against the captured support.
+            loss = LossTensors(loss_mask=experience.loss_mask if self.enable_sample_support_replay else None)
+        else:
+            loss = LossTensors(
+                old_action_log_probs=experience.action_log_probs,
+                base_action_log_probs=experience.base_action_log_probs,
+                advantages=experience.advantages,
+                loss_mask=experience.loss_mask,
+                rollout_action_logprobs=experience.rollout_logprobs,
+                response_mask=experience.response_mask,
+                real_sample_mask=experience.real_sample_mask,
+                loss_normalization=loss_normalization,
+            )
+        return HostMicrobatch(
+            sequences=experience.sequences,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            num_actions=experience.num_actions,
+            # Global sequence packing's segments (None when token-based batching is active).
+            sub_seq_lengths=experience.sub_seq_lengths,
+            rollout_expert_indices=routes,
+            router_padding_mask=experience.router_padding_mask if self.enable_router_replay else None,
+            rollout_sample_support=experience.rollout_sample_support if self.enable_sample_support_replay else None,
+            pixel_values=experience.pixel_values,
+            image_grid_thw=experience.image_grid_thw,
+            is_padding_batch=bool(experience.metadata and experience.metadata.get("is_padding_batch", False)),
+            loss=loss,
+        )
 
     def save_hf_model(self, export_dir: str, tokenizer):
         sync_params_for_export(self.actor_module, getattr(self, "optimizer", None))
@@ -1167,6 +1175,12 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             bridge_weights_path=bridge_weights_path,
             enable_mtp=self.cfg.mtp.enabled,
         )
+        # MTP with CP > 1: exchange the MTP roll's CP boundary tokens with one all-gather instead of megatron-core's
+        # P2P, whose lazy P2P connection setup can deadlock across nodes (SKYRL_MTP_ROLL_ALLGATHER=0/1 overrides).
+        apply_mtp_roll_allgather_patch(
+            mtp_enabled=self.cfg.mtp.enabled,
+            context_parallel_size=self.cfg.policy.megatron_config.context_parallel_size,
+        )
 
         if self.enable_router_replay:
             from skyrl.backends.skyrl_train.utils.replay_utils import (
@@ -1200,6 +1214,8 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             experts_shared_outer_loras=self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras,
             bf16=self.cfg.bf16,
         )
+        self._maybe_setup_expert_nvfp4()
+        self._maybe_setup_kv_cache_qat()
 
         if self._local_rank == 0 and not os.path.exists(
             model_path
@@ -1310,51 +1326,21 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
 
         self._drop_pixel_values_on_non_first_pp_stage(data)
 
-        # Build micro-batch dicts expected by forward_backward_mini_batch
-        micro_buffer = []
-        for experience in BatchIterator(data, micro_batch_size, drop_last=False):
-            sequences = experience.sequences
-            attention_mask = experience.attention_mask
-            position_ids = attention_mask.long().cumsum(-1) - 1
-            position_ids.masked_fill_(attention_mask == 0, 0)
-            rollout_expert_indices = experience.rollout_expert_indices
-
-            vlm_inputs = {}
-            if experience.pixel_values is not None:
-                vlm_inputs["pixel_values"] = experience.pixel_values
-            if experience.image_grid_thw is not None:
-                vlm_inputs["image_grid_thw"] = experience.image_grid_thw
-
-            micro_buffer.append(
-                {
-                    "sequences": sequences,
-                    "attention_mask": attention_mask,
-                    "position_ids": position_ids,
-                    "num_actions": experience.num_actions,
-                    "old_action_log_probs": experience.action_log_probs,
-                    "base_action_log_probs": experience.base_action_log_probs,
-                    "advantages": experience.advantages,
-                    "loss_mask": experience.loss_mask,
-                    "rollout_action_logprobs": experience.rollout_logprobs,
-                    "response_mask": experience.response_mask,
-                    "rollout_expert_indices": rollout_expert_indices if self.enable_router_replay else None,
-                    "router_padding_mask": experience.router_padding_mask if self.enable_router_replay else None,
-                    SAMPLE_SUPPORT_FIELD: (
-                        experience.rollout_sample_support if self.enable_sample_support_replay else None
-                    ),
-                    "sub_seq_lengths": experience.sub_seq_lengths,
-                    **vlm_inputs,
-                }
-            )
-
+        loss_normalization = MinibatchLossNormalization.from_batch(
+            data, dp_group=mpu.get_data_parallel_group(with_context_parallel=False)
+        )
+        micro_buffer = [
+            self._host_microbatch(experience, loss_normalization)
+            for experience in BatchIterator(data, micro_batch_size, drop_last=False)
+        ]
         for m_batch in micro_buffer:
-            m_batch["num_microbatches"] = len(micro_buffer)
+            m_batch.loss.num_microbatches = len(micro_buffer)
 
         if not micro_buffer:
             return WorkerOutput()
 
-        seq_len = micro_buffer[0]["sequences"].shape[1]
-        micro_bsz = micro_buffer[0]["sequences"].shape[0]
+        seq_len = micro_buffer[0].sequences.shape[1]
+        micro_bsz = micro_buffer[0].batch_size
 
         with torch.no_grad():
             metrics_list = self.model.forward_backward_mini_batch(
@@ -1386,7 +1372,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
 
         return WorkerOutput(loss_fn_outputs=all_loss_fn_outputs, metrics=status)
 
-    def _set_per_token_loss_counts(self, micro_buffer: List[dict]) -> None:
+    def _set_per_token_loss_counts(self, micro_buffer: List[HostMicrobatch]) -> None:
         """Attach token counts for Megatron's per-token loss normalization, if it is on."""
         if not getattr(get_model_config(self.actor_module[0]), "calculate_per_token_loss", False):
             return
@@ -1402,17 +1388,17 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         )
         local_counts = []
         for m_batch in micro_buffer:
-            if m_batch.get("sub_seq_lengths") is not None:
-                seqlens = [int(n) for row in m_batch["sub_seq_lengths"] for n in row.tolist()]
+            if m_batch.sub_seq_lengths is not None:
+                seqlens = [int(n) for row in m_batch.sub_seq_lengths for n in row.tolist()]
             else:
-                seqlens = m_batch["attention_mask"].sum(dim=-1).tolist()
+                seqlens = m_batch.attention_mask.sum(dim=-1).tolist()
             padded_total = sum(-(-int(n) // align) * align for n in seqlens)
             local_counts.append(padded_total // cp_size)
         total = torch.tensor(sum(local_counts), dtype=torch.int64, device=torch.cuda.current_device())
         torch.distributed.all_reduce(total, group=mpu.get_data_parallel_group(with_context_parallel=True))
         for m_batch, count in zip(micro_buffer, local_counts):
-            m_batch["num_tokens_local"] = count
-            m_batch["num_tokens_global"] = int(total.item())
+            m_batch.loss.num_tokens_local = count
+            m_batch.loss.num_tokens_global = int(total.item())
 
     @_counts_train_compute
     def forward_backward(
@@ -1421,6 +1407,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         loss_fn: Optional[str] = None,
         loss_fn_config: Optional[Dict[str, Any]] = None,
         return_per_token_outputs: bool = True,
+        loss_normalization: Optional[MinibatchLossNormalization] = None,
     ) -> WorkerOutput:
         """
         Perform forward and backward passes for a batch, handling micro-batching internally.
@@ -1438,6 +1425,8 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             loss_fn_config: Optional config overrides for the loss function.
             return_per_token_outputs: When False, skip building per-token
                 ``loss_fn_outputs`` when callers read only ``metrics``.
+            loss_normalization: Denominators of the optimizer step this call contributes to.
+                Defaults to counting ``data`` as the whole step.
 
         Returns:
             :class:`WorkerOutput` with per-sample ``loss_fn_outputs`` and scalar
@@ -1452,91 +1441,43 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
 
         use_token_batching = self.cfg.max_tokens_per_microbatch > 0
 
-        if use_token_batching:
-            microbatch_iterator = get_microbatch_iterator(
-                data,
-                micro_batch_size=self.cfg.micro_train_batch_size_per_gpu,
-                max_tokens_per_microbatch=self.cfg.max_tokens_per_microbatch,
-            )
-        else:
-            microbatch_iterator = None
-
-        # Build micro-batch dicts expected by forward_backward_mini_batch.
-        # Token-based batching yields TrainingInputBatch microbatches (converted to
-        # Experience here); sample-based BatchIterator yields Experience directly.
-        micro_buffer = []
-
-        if microbatch_iterator is not None:
-            experiences = (BaseBatchIterator.batch_to_experience(mb) for mb in microbatch_iterator)
-        else:
-            experiences = BatchIterator(data, self.cfg.micro_train_batch_size_per_gpu, drop_last=False)
-
-        for experience in experiences:
-            attention_mask = experience.attention_mask
-            position_ids = attention_mask.long().cumsum(-1) - 1
-            position_ids.masked_fill_(attention_mask == 0, 0)
-            rollout_expert_indices = experience.rollout_expert_indices
-
-            vlm_inputs = {}
-            if experience.pixel_values is not None:
-                vlm_inputs["pixel_values"] = experience.pixel_values
-            if experience.image_grid_thw is not None:
-                vlm_inputs["image_grid_thw"] = experience.image_grid_thw
-
-            micro_buffer.append(
-                {
-                    "sequences": experience.sequences,
-                    "attention_mask": attention_mask,
-                    "position_ids": position_ids,
-                    "num_actions": experience.num_actions,
-                    "old_action_log_probs": experience.action_log_probs,
-                    "base_action_log_probs": experience.base_action_log_probs,
-                    "advantages": experience.advantages,
-                    "loss_mask": experience.loss_mask,
-                    "rollout_action_logprobs": experience.rollout_logprobs,
-                    "response_mask": experience.response_mask,
-                    "rollout_expert_indices": rollout_expert_indices if self.enable_router_replay else None,
-                    "router_padding_mask": experience.router_padding_mask if self.enable_router_replay else None,
-                    SAMPLE_SUPPORT_FIELD: (
-                        experience.rollout_sample_support if self.enable_sample_support_replay else None
-                    ),
-                    # used with global sequence packing (None when token-based batching is active)
-                    "sub_seq_lengths": experience.sub_seq_lengths,
-                    "is_padding_batch": (
-                        experience.metadata.get("is_padding_batch", False) if experience.metadata else False
-                    ),
-                    **vlm_inputs,
-                }
-            )
-
-        # Count real (non-padding) microbatches. Token-based batching appends padding
-        # microbatches so every DP rank runs the same number of forward passes; they must
-        # not inflate the KL/entropy denominators. Use the iterator's padding count rather
-        # than loss_mask, since a real microbatch can be all-zero (e.g. DAPO overlong filtering).
-        num_padding_microbatches = (
-            getattr(microbatch_iterator, "num_padding_microbatches", 0) if microbatch_iterator is not None else 0
+        microbatch_iterator = get_microbatch_iterator(
+            data,
+            micro_batch_size=self.cfg.micro_train_batch_size_per_gpu,
+            max_tokens_per_microbatch=self.cfg.max_tokens_per_microbatch,
         )
-        num_real_microbatches = len(micro_buffer) - num_padding_microbatches
+        if loss_normalization is None:
+            loss_normalization = MinibatchLossNormalization.from_batch(
+                data,
+                dp_group=mpu.get_data_parallel_group(with_context_parallel=False),
+            )
+
+        # Both iterator modes share the same batch-to-experience conversion.
+        micro_buffer = [
+            self._host_microbatch(BaseBatchIterator.batch_to_experience(mb), loss_normalization)
+            for mb in microbatch_iterator
+        ]
+
+        num_padding_microbatches = microbatch_iterator.num_padding_microbatches
         for m_batch in micro_buffer:
-            m_batch["num_microbatches"] = len(micro_buffer)
-            m_batch["num_real_microbatches"] = num_real_microbatches
+            m_batch.loss.num_microbatches = len(micro_buffer)
 
         if not micro_buffer:
             # Still join the per-token count all-reduce so ranks with microbatches don't hang.
             self._set_per_token_loss_counts(micro_buffer)
             return WorkerOutput()
 
-        seq_len = micro_buffer[0]["sequences"].shape[1]
+        seq_len = micro_buffer[0].sequences.shape[1]
 
         if use_token_batching:
             # With token-based batching, microbatches may have different batch sizes.
             # Megatron's forward_backward_func requires uniform micro_batch_size,
             # so pad all microbatches to the max batch size across microbatches.
-            max_micro_bsz = max(m["sequences"].shape[0] for m in micro_buffer)
-            micro_buffer = [self._pad_microbatch_to_size(m, max_micro_bsz) for m in micro_buffer]
+            max_micro_bsz = max(m.batch_size for m in micro_buffer)
+            micro_buffer = [m.padded(max_micro_bsz) for m in micro_buffer]
             micro_bsz = max_micro_bsz
         else:
-            micro_bsz = micro_buffer[0]["sequences"].shape[0]
+            micro_bsz = micro_buffer[0].batch_size
 
         self._set_per_token_loss_counts(micro_buffer)
 
@@ -1547,7 +1488,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             and mpu.get_pipeline_model_parallel_rank() == 0
             and mpu.get_context_parallel_rank() == 0
         ):
-            real_tokens = int(sum(int(mb["attention_mask"].sum().item()) for mb in micro_buffer))
+            real_tokens = int(sum(int(mb.attention_mask.sum().item()) for mb in micro_buffer))
             num_microbatches = len(micro_buffer)
             dp_rank = mpu.get_data_parallel_rank()
             logger.info(
@@ -1567,6 +1508,13 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
 
         if self.empty_cuda_cache_after_backward:
             torch.cuda.empty_cache()
+        elif self._expert_nvfp4_cache_flush_pending:
+            # Once, before the first optimizer step: NCCL creates the optimizer step's communicators lazily and
+            # cudaMallocs outside PyTorch's pool. expert_nvfp4's short-lived NVFP4 buffers leave that pool more
+            # fragmented (GLM-5.3 512k: +13 GiB reserved at step 1, same allocated peak as bf16), which otherwise OOMs
+            # NCCL there. Later steps reuse the cached blocks, so one flush is enough.
+            self._expert_nvfp4_cache_flush_pending = False
+            torch.cuda.empty_cache()
 
         # Aggregate metrics across micro-batches
         loss_fn_output_batches = []
@@ -1580,7 +1528,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             # ...) are meaningless and would drag down the mean-reduced metrics. Summed
             # metrics (e.g. policy_loss) are unaffected since padding contributes 0, but
             # excluding them here keeps both reductions correct.
-            if m_batch["is_padding_batch"]:
+            if m_batch.is_padding_batch:
                 continue
             for k, v in metrics.items():
                 all_metrics[k].append(v)
@@ -1624,19 +1572,30 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 for k, v in moe_metrics.items():
                     status[k] = v
 
-        if not any(loss_fn_output_batches):
-            all_loss_fn_outputs = []
-        elif isinstance(microbatch_iterator, TokenBasedBatchIterator):
-            all_loss_fn_outputs = microbatch_iterator.reorder_and_combine_items(loss_fn_output_batches)
-        else:
-            all_loss_fn_outputs = [item for batch in loss_fn_output_batches for item in batch]
-
-        return WorkerOutput(loss_fn_outputs=all_loss_fn_outputs, metrics=status)
+        return WorkerOutput(
+            loss_fn_outputs=microbatch_iterator.reorder_and_combine_items(loss_fn_output_batches), metrics=status
+        )
 
     def pop_train_compute_seconds(self) -> float:
         """Returns the seconds spent in ``forward_backward`` and ``optim_step`` since the last call."""
         seconds, self._train_compute_seconds = self._train_compute_seconds, 0.0
         return seconds
+
+    def _sync_expert_nvfp4_weight_version(self) -> None:
+        """``expert_nvfp4`` stochastic weight rounding draws per optimizer step: its version is the LR scheduler's
+        step count, which the checkpoint restores, so a run resumed at a step draws as a continuous one does."""
+        if not self.cfg.policy.megatron_config.expert_nvfp4 or self.scheduler is None:
+            return
+        from skyrl.backends.skyrl_train.workers.megatron.quantization.expert_nvfp4 import (
+            set_weight_version,
+        )
+
+        set_weight_version(self.scheduler.num_steps)
+
+    def load_checkpoint(self, ckpt_dir: str, load_optimizer_states: bool = True, load_lr_scheduler_states: bool = True):
+        states = super().load_checkpoint(ckpt_dir, load_optimizer_states, load_lr_scheduler_states)
+        self._sync_expert_nvfp4_weight_version()
+        return states
 
     @_counts_train_compute
     def optim_step(self) -> Optional[float]:
@@ -1665,6 +1624,8 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         self.model.run_pending_grad_sync()
 
         grad_norm = self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler, name="actor")
+        # New weights: stochastic weight rounding draws afresh.
+        self._sync_expert_nvfp4_weight_version()
 
         # Clear the DDP grad buffers for the next window. `optimizer.zero_grad()` inside
         # `optimizer_step` only drops `param.grad` / the fp32 main-param grads -- the
@@ -1681,6 +1642,14 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         if grad_norm is not None:
             grad_norm = grad_norm.detach().cpu().item() if hasattr(grad_norm, "item") else grad_norm
         return grad_norm
+
+    def mtp_grad_norm(self) -> Optional[float]:
+        """The MTP heads' own pre-clip grad norm from the last ``optim_step`` (``mtp/grad_clip.py``, installed
+        whenever heads are trained), or None if that step was skipped on inf/nan grads. It is a collective
+        reduction, so every rank holds the same value."""
+        norm = self.optimizer.mtp_grad_norm
+        # float() also unwraps the 1-element tensor Megatron's grad-norm may return.
+        return None if norm is None else float(norm)
 
     def get_lr(self) -> Optional[float]:
         """
@@ -1769,6 +1738,47 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         from skyrl.backends.skyrl_train.weight_sync.sources import MegatronWeightSource
 
         source = MegatronWeightSource(self.bridge, self.actor_module, dtype)
+        megatron_config = self.cfg.policy.megatron_config
+        if megatron_config.expert_nvfp4:
+            from skyrl.backends.skyrl_train.weight_sync.nvfp4 import (
+                Nvfp4WeightQuantSettings,
+                nvfp4_bf16_layers,
+            )
+            from skyrl.backends.skyrl_train.weight_sync.sources import (
+                SerializedNvfp4WeightSource,
+            )
+
+            if backend not in {"nccl", "ipc"}:
+                raise ValueError(
+                    f"expert_nvfp4 weight sync requires the NCCL or CUDA-IPC push backend, got {backend!r}"
+                )
+            stacked_num_experts, min_packed_bytes = None, 0
+            if megatron_config.expert_nvfp4_stacked_sync:
+                from skyrl.backends.skyrl_train.weight_sync.nvfp4_stacked import (
+                    max_stacked_wire_bytes,
+                )
+
+                hf = self.strategy.hf_config
+                hf = getattr(hf, "text_config", None) or hf
+                stacked_num_experts = next(
+                    (
+                        getattr(hf, k)
+                        for k in ("num_experts", "n_routed_experts", "num_local_experts")
+                        if getattr(hf, k, None)
+                    ),
+                    None,
+                )
+                moe_inter = getattr(hf, "moe_intermediate_size", None)
+                if not stacked_num_experts or not moe_inter:
+                    raise ValueError("expert_nvfp4_stacked_sync: cannot read num_experts / moe_intermediate_size")
+                min_packed_bytes = max_stacked_wire_bytes(stacked_num_experts, hf.hidden_size, moe_inter)
+            return SerializedNvfp4WeightSource(
+                source,
+                Nvfp4WeightQuantSettings(megatron_config.expert_nvfp4_block_scale),
+                bf16_layers=nvfp4_bf16_layers(self.strategy.hf_config.num_hidden_layers, megatron_config),
+                stacked_num_experts=stacked_num_experts,
+                min_packed_buffer_bytes=min_packed_bytes,
+            )
         if self._serialized_fp8_config is not None:
             from skyrl.backends.skyrl_train.weight_sync.sources import (
                 SerializedFp8WeightSource,
@@ -2292,6 +2302,8 @@ class MegatronRefWorkerBase(MegatronWorker, RefWorkerBase):
             ddp_config=None,
             bf16=self.cfg.bf16,
         )
+        self._maybe_setup_expert_nvfp4()
+        self._maybe_setup_kv_cache_qat()
 
         # download model weights from huggingface (need to be done for ref worker as well, else errors when colocate_all=False)
         if self._local_rank == 0 and not os.path.exists(

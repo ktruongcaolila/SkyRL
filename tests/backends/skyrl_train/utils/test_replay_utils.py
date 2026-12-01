@@ -6,9 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
-    build_token_metadata_layout,
-)
+from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
 from skyrl.backends.skyrl_train.utils import replay_utils
 from skyrl.backends.skyrl_train.utils.packed_tensor import PackedTensor
 from skyrl.backends.skyrl_train.utils.replay_utils import make_replay_padding_indices
@@ -19,24 +17,35 @@ def _pack_routes(routes: torch.Tensor, attention_mask: torch.Tensor) -> PackedTe
     return PackedTensor.from_segments([routes[row][attention_mask[row].bool()] for row in range(routes.shape[0])])
 
 
-@pytest.fixture
-def parallel_state(monkeypatch):
-    try:
-        import megatron.core.parallel_state as mpu
-    except ModuleNotFoundError:
-        megatron = types.ModuleType("megatron")
-        core = types.ModuleType("megatron.core")
-        mpu = types.ModuleType("megatron.core.parallel_state")
-        megatron.core = core
-        core.parallel_state = mpu
-        monkeypatch.setitem(sys.modules, "megatron", megatron)
-        monkeypatch.setitem(sys.modules, "megatron.core", core)
-        monkeypatch.setitem(sys.modules, "megatron.core.parallel_state", mpu)
+class _Replay:
+    """A megatron-core ``RouterReplay`` instance, as replay setup uses it."""
 
-    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
-    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
-    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0, raising=False)
-    return mpu
+    def __init__(self, is_mtp_layer=False):
+        self.is_mtp_layer = is_mtp_layer
+        self.target_topk_idx = self.router_replay_action = None
+
+    def set_target_indices(self, indices):
+        self.target_topk_idx = indices
+
+
+def _install_router_replay(monkeypatch, instances):
+    """Stub megatron-core's ``RouterReplay`` registry over ``instances``; returns ``RouterReplayAction``."""
+
+    class RouterReplay:
+        @staticmethod
+        def get_instances(is_mtp_layer=None):
+            return [r for r in instances if is_mtp_layer is None or r.is_mtp_layer == is_mtp_layer]
+
+        @staticmethod
+        def set_global_router_replay_action(action, *, is_mtp_layer=None):
+            for router in RouterReplay.get_instances(is_mtp_layer):
+                router.router_replay_action = action
+
+    module = types.ModuleType("megatron.core.transformer.moe.router_replay")
+    module.RouterReplay = RouterReplay
+    module.RouterReplayAction = SimpleNamespace(REPLAY_FORWARD="replay_forward", REPLAY_BACKWARD="replay_backward")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module.RouterReplayAction
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int16, torch.int32])
@@ -56,13 +65,28 @@ def test_replay_padding_rejects_missing_topk(shape):
 @pytest.mark.parametrize("batch_size", [1, 2, 3])
 @pytest.mark.parametrize("tp_size", [1, 2, 8])
 def test_replay_indices_match_router_token_order(batch_size, tp_size):
-    routes = torch.arange(batch_size * 16 * 2 * 2).reshape(batch_size, 16, 2, 2)
-    for local_routes in routes.chunk(tp_size, dim=1):
-        per_layer = replay_utils._split_replay_indices(local_routes)
+    seq_len, num_layers = 16, 2
+    routes = torch.arange(batch_size * seq_len * num_layers * 2, dtype=torch.int32).reshape(
+        batch_size, seq_len, num_layers, 2
+    )
+    attention_mask = torch.ones((batch_size, seq_len), dtype=torch.long)
+    layout = TokenLayout.build(attention_mask, packed=False, tp_size=tp_size)
+    routers = [SimpleNamespace(layer_number=layer + 1) for layer in range(num_layers)]
+    for tp_rank, local_routes in enumerate(routes.chunk(tp_size, dim=1)):
+        per_layer, _ = replay_utils.select_rank_replay_routes(
+            _pack_routes(routes, attention_mask),
+            torch.zeros((batch_size, seq_len), dtype=torch.bool),
+            layout,
+            router_replay_instances=routers,
+            stage_layer_range=(0, num_layers),
+            hybrid_layer_pattern=None,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+        )
         for layer, actual in enumerate(per_layer):
             expected = torch.stack(
                 [local_routes[batch, pos, layer] for pos in range(local_routes.shape[1]) for batch in range(batch_size)]
-            ).to(torch.int32)
+            )
             torch.testing.assert_close(actual, expected)
 
 
@@ -71,42 +95,9 @@ def test_replay_has_no_dispatcher_specific_patch():
 
 
 @pytest.mark.parametrize("route_dtype", [torch.uint8, torch.int16, torch.int32])
-def test_setup_replay_installs_indices_and_returns_model_mask(monkeypatch, parallel_state, route_dtype):
-    router_replay_module = types.ModuleType("megatron.core.transformer.moe.router_replay")
-
-    class RouterReplay:
-        global_router_replay_instances = [object()]
-        replay_data = None
-        action = None
-
-        @classmethod
-        def set_replay_data(cls, replay_data):
-            cls.replay_data = replay_data
-
-        @classmethod
-        def set_global_router_replay_action(cls, action):
-            cls.action = action
-
-    class RouterReplayAction:
-        REPLAY_FORWARD = "replay_forward"
-
-    router_replay_module.RouterReplay = RouterReplay
-    router_replay_module.RouterReplayAction = RouterReplayAction
-    monkeypatch.setitem(sys.modules, "megatron.core.transformer.moe.router_replay", router_replay_module)
-    monkeypatch.setattr(replay_utils, "_get_current_pp_stage_layer_range", lambda model_config: (1, 1))
-    monkeypatch.setattr(
-        replay_utils,
-        "scatter_router_padding_mask_for_model",
-        lambda mask, model, model_config: mask,
-    )
-    apply_layout = replay_utils.align_packed_token_metadata
-    routed_layer_counts = []
-
-    def record_routed_layer_count(metadata, layout, padding_value):
-        routed_layer_counts.append(metadata.row_shape[0])
-        return apply_layout(metadata, layout, padding_value)
-
-    monkeypatch.setattr(replay_utils, "align_packed_token_metadata", record_routed_layer_count)
+def test_replay_selects_this_stages_routes_and_installs_them(monkeypatch, route_dtype):
+    router = _Replay()
+    RouterReplayAction = _install_router_replay(monkeypatch, [router])
 
     routes = torch.tensor(
         [
@@ -121,58 +112,72 @@ def test_setup_replay_installs_indices_and_returns_model_mask(monkeypatch, paral
     )
     attention_mask = torch.tensor([[0, 1, 1, 1]])
     router_padding_mask = torch.tensor([[1, 0, 0, 1]], dtype=torch.bool)
-    metadata_layout = build_token_metadata_layout(
-        attention_mask,
-        routes.device,
-        packed=False,
-        fp8_enabled=False,
-    )
+    layout = TokenLayout.build(attention_mask, packed=False, tp_size=1)
 
-    model_kwargs = replay_utils.setup_per_microbatch_replay_forward(
+    # This stage holds layer 1 of 3.
+    local_routes, aligned_mask = replay_utils.select_rank_replay_routes(
         _pack_routes(routes, attention_mask),
         router_padding_mask,
-        attention_mask,
-        model=object(),
-        model_config=SimpleNamespace(fp8=None),
-        metadata_layout=metadata_layout,
+        layout,
+        router_replay_instances=[router],
+        stage_layer_range=(1, 1),
+        hybrid_layer_pattern=None,
+        tp_size=1,
+        tp_rank=0,
     )
+    replay_utils.install_replay_forward(local_routes)
 
-    assert RouterReplay.replay_data[0].tolist() == [[1, 2], [3, 4], [5, 6]]
-    assert RouterReplay.replay_data[0].dtype == torch.int32
-    assert RouterReplay.action == RouterReplayAction.REPLAY_FORWARD
-    assert model_kwargs["padding_mask"].tolist() == [[False, False, True]]
-    assert routed_layer_counts == [1]
+    # Only this stage's layer is selected, still in the compact rollout dtype.
+    assert local_routes.shape == (1, 3, 2) and local_routes.dtype == route_dtype
+    assert router.target_topk_idx.tolist() == [[1, 2], [3, 4], [5, 6]]
+    assert router.target_topk_idx.dtype == torch.int32
+    assert router.router_replay_action == RouterReplayAction.REPLAY_FORWARD
+    assert aligned_mask.tolist() == [[False, False, True]]
+
+
+def test_replay_setup_leaves_mtp_routers_alone(monkeypatch):
+    """Replay installs routes and actions on the trunk's routers only; an MTP head's router keeps routing itself."""
+    trunk_routers = [_Replay(), _Replay()]
+    mtp_router = _Replay(is_mtp_layer=True)
+    RouterReplayAction = _install_router_replay(monkeypatch, [*trunk_routers, mtp_router])
+
+    # Two captured layers, one per trunk router. vLLM captures no route for the MTP head.
+    routes = torch.tensor([[[[1, 2], [11, 12]], [[3, 4], [13, 14]], [[5, 6], [15, 16]]]], dtype=torch.int16)
+    attention_mask = torch.ones((1, 3), dtype=torch.long)
+    layout = TokenLayout.build(attention_mask, packed=False, tp_size=1)
+
+    local_routes, _ = replay_utils.select_rank_replay_routes(
+        _pack_routes(routes, attention_mask),
+        torch.zeros((1, 3), dtype=torch.bool),
+        layout,
+        router_replay_instances=trunk_routers,
+        stage_layer_range=(0, 2),
+        hybrid_layer_pattern=None,
+        tp_size=1,
+        tp_rank=0,
+    )
+    replay_utils.install_replay_forward(local_routes)
+
+    assert [router.target_topk_idx.tolist() for router in trunk_routers] == [
+        [[1, 2], [3, 4], [5, 6]],
+        [[11, 12], [13, 14], [15, 16]],
+    ]
+    assert [router.router_replay_action for router in trunk_routers] == [RouterReplayAction.REPLAY_FORWARD] * 2
+    assert mtp_router.target_topk_idx is None
+    assert mtp_router.router_replay_action is None
+
+    replay_utils.setup_per_microbatch_replay_backward()
+
+    assert [router.router_replay_action for router in trunk_routers] == [RouterReplayAction.REPLAY_BACKWARD] * 2
+    assert mtp_router.router_replay_action is None
 
 
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_replay_indices_are_dtype_independent(monkeypatch, parallel_state, packed, tp_size):
+def test_replay_indices_are_dtype_independent(monkeypatch, packed, tp_size):
     """Compact host routes must produce the same int32 replay data as int32 routes."""
-    router_replay_module = types.ModuleType("megatron.core.transformer.moe.router_replay")
-
-    class RouterReplay:
-        global_router_replay_instances = [object(), object()]
-        replay_data = None
-
-        @classmethod
-        def set_replay_data(cls, replay_data):
-            cls.replay_data = replay_data
-
-        @classmethod
-        def set_global_router_replay_action(cls, action):
-            pass
-
-    router_replay_module.RouterReplay = RouterReplay
-    router_replay_module.RouterReplayAction = SimpleNamespace(REPLAY_FORWARD="replay_forward")
-    monkeypatch.setitem(sys.modules, "megatron.core.transformer.moe.router_replay", router_replay_module)
-    monkeypatch.setattr(replay_utils, "_get_current_pp_stage_layer_range", lambda model_config: (1, 2))
-    monkeypatch.setattr(
-        replay_utils,
-        "scatter_router_padding_mask_for_model",
-        lambda mask, model, model_config: mask,
-    )
-    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size, raising=False)
-    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: tp_size - 1, raising=False)
+    routers = [_Replay(), _Replay()]
+    _install_router_replay(monkeypatch, routers)
 
     batch, seq_len, num_layers, topk = 2, 8, 4, 2
     base = torch.arange(batch * seq_len * num_layers * topk, dtype=torch.int32) % 4096 + 256
@@ -185,22 +190,19 @@ def test_replay_indices_are_dtype_independent(monkeypatch, parallel_state, packe
     router_padding_mask[1, -1] = True
 
     def run(routes):
-        layout = build_token_metadata_layout(
-            attention_mask,
-            routes.device,
-            packed=packed,
-            fp8_enabled=False,
-        )
-        replay_utils.setup_per_microbatch_replay_forward(
+        layout = TokenLayout.build(attention_mask, packed=packed, tp_size=tp_size)
+        local_routes, _ = replay_utils.select_rank_replay_routes(
             _pack_routes(routes, attention_mask),
             router_padding_mask,
-            attention_mask,
-            model=object(),
-            model_config=SimpleNamespace(fp8=None, sequence_parallel=False),
-            metadata_layout=layout,
-            remove_microbatch_padding=packed,
+            layout,
+            router_replay_instances=routers,
+            stage_layer_range=(1, 2),
+            hybrid_layer_pattern=None,
+            tp_size=tp_size,
+            tp_rank=tp_size - 1,
         )
-        return [tensor.clone() for tensor in RouterReplay.replay_data]
+        replay_utils.install_replay_forward(local_routes)
+        return [router.target_topk_idx.clone() for router in routers]
 
     from_int16 = run(routes_int16)
     from_int32 = run(routes_int32)
@@ -213,15 +215,10 @@ def test_replay_indices_are_dtype_independent(monkeypatch, parallel_state, packe
 
 @pytest.mark.parametrize(
     ("model_kind", "pre_process", "expected"),
-    [
-        ("gpt", True, [[False, False, True, True]]),
-        ("gpt", False, [[True, True]]),
-        ("hybrid", True, [[True, True]]),
-    ],
+    [("gpt", True, True), ("gpt", False, False), ("hybrid", True, False)],
 )
-def test_sequence_parallel_mask_layout(monkeypatch, model_kind, pre_process, expected):
+def test_only_a_gpt_first_stage_scatters_its_router_padding_mask(monkeypatch, model_kind, pre_process, expected):
     hybrid_model = types.ModuleType("megatron.core.models.hybrid.hybrid_model")
-    tensor_parallel = types.ModuleType("megatron.core.tensor_parallel")
     utils = types.ModuleType("megatron.core.utils")
 
     class HybridModel:
@@ -233,21 +230,12 @@ def test_sequence_parallel_mask_layout(monkeypatch, model_kind, pre_process, exp
             self.pre_process = pre_process
 
     hybrid_model.HybridModel = HybridModel
-    tensor_parallel.scatter_to_sequence_parallel_region = lambda value: value.chunk(2, dim=0)[1]
     utils.unwrap_model = lambda model: model
     monkeypatch.setitem(sys.modules, "megatron.core.models.hybrid.hybrid_model", hybrid_model)
-    monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", tensor_parallel)
     monkeypatch.setitem(sys.modules, "megatron.core.utils", utils)
 
-    mask = torch.tensor([[0, 0, 1, 1]], dtype=torch.bool)
     model = HybridModel() if model_kind == "hybrid" else GPTModel()
-    scattered = replay_utils.scatter_router_padding_mask_for_model(
-        mask,
-        model,
-        SimpleNamespace(sequence_parallel=True),
-    )
-
-    assert scattered.tolist() == expected
+    assert replay_utils.model_scatters_router_padding_mask(model) is expected
 
 
 @pytest.fixture
@@ -325,7 +313,6 @@ _GLM5_PATTERN = "D-" * 3 + "DE" * 75
     ],
 )
 def test_hybrid_router_layers_map_to_decoder_layers(pattern, num_layers, hybrid, expected):
-    config = SimpleNamespace(hybrid_layer_pattern=pattern)
-    assert replay_utils._hybrid_to_decoder_layer_indices(config, num_layers, hybrid) == expected
+    assert replay_utils._hybrid_to_decoder_layer_indices(pattern, num_layers, hybrid) == expected
     # GPTModel configs have no hybrid pattern.
-    assert replay_utils._hybrid_to_decoder_layer_indices(SimpleNamespace(), num_layers, hybrid) == hybrid
+    assert replay_utils._hybrid_to_decoder_layer_indices(None, num_layers, hybrid) == hybrid

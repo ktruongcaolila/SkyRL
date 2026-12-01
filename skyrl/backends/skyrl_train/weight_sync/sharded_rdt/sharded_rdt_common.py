@@ -9,8 +9,9 @@ The gather-group partition itself is ``base.layerwise_groups``: it defines what 
 group index means for any ``WeightSource``, not just this transport.
 """
 
-from collections.abc import Callable
-from typing import Any
+from collections import Counter
+from collections.abc import Callable, Sequence
+from typing import Any, NamedTuple
 
 import torch
 
@@ -47,9 +48,12 @@ ALLOWED_OPS = frozenset(SUPPORTED_OPS.values())
 # Ray Direct Transport landed in halves: the actor opt-in
 # ``enable_tensor_transport`` in 2.49, and ``ray.experimental``'s
 # ``register_nixl_memory`` / ``set_target_for_ref`` — which this transport calls
-# directly — in 2.55. The floor is the tested version rather than the earliest
-# one that could import; 2.55 has never been run against.
-RDT_MIN_RAY_VERSION = "2.56.0"
+# directly — in 2.55. The floor is 2.58 because Ray 2.57 and older have a race in
+# ``RDTManager.set_tensor_transport_metadata_and_trigger_queued_operations``: the
+# set call can arrive before the register call, which raises ``KeyError`` and then
+# crashes the actor with SIGSEGV in ``set_direct_transport_metadata`` during the
+# initial sync. Ray 2.58 fixes it (ray-project/ray#64558).
+RDT_MIN_RAY_VERSION = "2.58.0"
 
 
 def check_ray_rdt_version() -> None:
@@ -59,6 +63,8 @@ def check_ray_rdt_version() -> None:
     check the failure is an opaque option-validation error out of
     ``.options(enable_tensor_transport=True)`` (below 2.49) or an ImportError
     raised deep in the first pull, long after init reported success (below 2.55).
+    Below 2.58, a race in Ray Direct Transport metadata registration can crash
+    a producer sidecar with SIGSEGV during the initial sync.
 
     Raises:
         ValueError: the installed Ray predates ``RDT_MIN_RAY_VERSION``.
@@ -71,9 +77,9 @@ def check_ray_rdt_version() -> None:
     current = version.parse(importlib.metadata.version("ray"))
     if current < required:
         raise ValueError(
-            f"The 'sharded_rdt' weight transfer backend requires Ray >= {required}, the version it "
-            f"is tested against; Ray Direct Transport (ray.experimental.register_nixl_memory / "
-            f"set_target_for_ref) needs at least 2.55. Found {current}. "
+            f"The 'sharded_rdt' weight transfer backend requires Ray >= {required}. Ray versions "
+            f"below 2.58 have a Ray Direct Transport race that can crash the producer with SIGSEGV "
+            f"during the initial sync (ray-project/ray#64558). Found {current}. "
             f"Run `pip install -U 'ray>={required}'`."
         )
 
@@ -85,6 +91,163 @@ def assign_producer_indices(num_producers: int, num_consumers: int, consumer_idx
     if p >= c:
         return list(range(consumer_idx * p // c, (consumer_idx + 1) * p // c))
     return [consumer_idx * p // c]
+
+
+class TrainerCopy(NamedTuple):
+    """Where a trainer rank sits among the trainer's disjoint full model copies.
+
+    Lanes (``plan_producer_lanes``) are built from these: a producer's lane is
+    ``copy_rank % num_lanes``.
+    """
+
+    copy_rank: int
+    """Which copy this rank belongs to, in ``[0, num_copies)``. Shared by every
+    rank of that copy; together those ranks hold every name."""
+    num_copies: int
+    """Disjoint full copies across the trainer; the same on every rank. 1 means
+    unreplicated."""
+
+
+class LanePlan(NamedTuple):
+    """The trainer's lane assignment, shipped to the consumers and producers.
+
+    A lane pairs a subset of inference deployments with a subset of trainer
+    copies: deployment ``d`` pulls only from producers in lane
+    ``d % num_lanes``. Lanes spread the deployments' pulls over every copy
+    instead of all reading one.
+    """
+
+    producer_lane: list[int]
+    """Per producer rank, its lane in ``[0, num_lanes)``; all 0 with one lane."""
+    num_copies: int
+    """Disjoint full model copies the trainer ranks reported."""
+    num_lanes: int
+    """Lanes in use. Divides ``num_copies`` and is at most the deployment count."""
+
+
+def count_lanes(producer_lane: Sequence[int]) -> int:
+    """Lanes in a shipped ``producer_lane`` table. The router and the producer
+    both derive the lane count here, from the same wire data, so their share
+    groups cannot disagree."""
+    return max(producer_lane, default=0) + 1
+
+
+def share_group_of(consumer_id: int, workers_per_replica: int, num_lanes: int) -> int:
+    """The slot-sharing group of ``consumer_id``: its worker index within its
+    lane (deployment ``d`` is in lane ``d % num_lanes``).
+
+    Every consumer of one group routes every name to the same producer
+    (``RdtRouter.producer_for``), so their pulls are byte-identical. With
+    ``workers_per_replica <= 0`` nothing is shared: each consumer is its own
+    group.
+    """
+    if workers_per_replica <= 0:
+        return consumer_id
+    deployment, worker = divmod(consumer_id, workers_per_replica)
+    return worker + workers_per_replica * (deployment % max(1, num_lanes))
+
+
+def _check_copies(
+    names: Sequence[str],
+    name_owner_class: Sequence[int],
+    owner_sets: Sequence[Sequence[int]],
+    rank_copies: Sequence[TrainerCopy],
+) -> int:
+    """The ``num_copies`` every rank reports, once the copies are checked to be
+    disjoint and full: one count, ranks in range, every name held by every copy.
+
+    Raises:
+        ValueError: naming the disagreeing counts, the out-of-range copy rank,
+            or the first name some copy does not hold.
+    """
+    counts = sorted({c.num_copies for c in rank_copies})
+    if len(counts) > 1:
+        by_count = {n: [p for p, c in enumerate(rank_copies) if c.num_copies == n] for n in counts}
+        raise ValueError(
+            "trainer ranks disagree on num_copies: "
+            + "; ".join(f"{n} on ranks {ranks[:8]}" for n, ranks in by_count.items())
+        )
+    num_copies = counts[0]
+    bad = [(p, c.copy_rank) for p, c in enumerate(rank_copies) if not 0 <= c.copy_rank < num_copies]
+    if bad:
+        raise ValueError(f"copy_rank out of range [0, {num_copies}) (rank, copy_rank): {bad[:8]}")
+    copy_rank = [c.copy_rank for c in rank_copies]
+    first_name: dict[int, str] = {}
+    for n, oc in zip(names, name_owner_class):
+        first_name.setdefault(oc, n)
+    every = set(range(num_copies))
+    for oc, row in enumerate(owner_sets):
+        missing = sorted(every - {copy_rank[p] for p in row})
+        if missing:
+            raise ValueError(
+                f"trainer copies {missing} of {num_copies} do not hold {first_name[oc]!r} "
+                f"(owners {list(row)[:8]}, their copy ranks {sorted({copy_rank[p] for p in row})}). "
+                "GroupedWeightSource.trainer_copy() must partition the ranks into full model copies."
+            )
+    return num_copies
+
+
+def _lanes_keep_workers(
+    group_owners: Sequence[Sequence[int]], copy_rank: Sequence[int], num_lanes: int, workers_per_replica: int
+) -> bool:
+    """Whether every lane holds at least ``workers_per_replica`` owners of every
+    gather group when copy ``k`` is in lane ``k % num_lanes``."""
+    for g in group_owners:
+        if not g:
+            continue
+        per_lane = Counter(copy_rank[p] % num_lanes for p in g)
+        if min(per_lane[k] for k in range(num_lanes)) < workers_per_replica:
+            return False
+    return True
+
+
+def plan_producer_lanes(
+    names: Sequence[str],
+    name_owner_class: Sequence[int],
+    owner_sets: Sequence[Sequence[int]],
+    group_owners: Sequence[Sequence[int]],
+    rank_copies: Sequence[TrainerCopy],
+    workers_per_replica: int,
+    num_deployments: int,
+) -> LanePlan:
+    """Assign each producer the lane its trainer copy serves.
+
+    Deployments in lane ``k`` read only from producers in lane ``k``, so a name
+    held once per trainer copy is served by every copy instead of one. The lane
+    count is the largest that:
+
+    - divides ``num_copies``, so copy ``k`` in lane ``k % num_lanes`` gives
+      every lane the same number of whole copies;
+    - is at most ``num_deployments``, so every lane has a deployment;
+    - keeps at least ``workers_per_replica`` owners of every gather group in
+      each lane, so a name every worker reads keeps one producer per worker
+      and no producer gains serve rings.
+
+    One lane (today's routing) when none larger qualifies.
+
+    Args:
+        names: Every parameter name, in metadata order.
+        name_owner_class: Per name, its index into ``owner_sets``.
+        owner_sets: The distinct producer sets, as shipped to the consumers.
+        group_owners: Per gather group, every producer holding any of its names.
+        rank_copies: Per producer rank, its ``GroupedWeightSource.trainer_copy()``.
+        workers_per_replica: Consumers per inference deployment; 0 when slot
+            sharing is off, which leaves one lane.
+        num_deployments: Inference deployments (``num_consumers //
+            workers_per_replica``).
+
+    Raises:
+        ValueError: the copies are not disjoint and full (``_check_copies``).
+    """
+    num_copies = _check_copies(names, name_owner_class, owner_sets, rank_copies)
+    copy_rank = [c.copy_rank for c in rank_copies]
+    num_lanes = 1
+    if workers_per_replica > 0:
+        for lanes in range(min(num_copies, num_deployments), 1, -1):
+            if num_copies % lanes == 0 and _lanes_keep_workers(group_owners, copy_rank, lanes, workers_per_replica):
+                num_lanes = lanes
+                break
+    return LanePlan([r % num_lanes for r in copy_rank], num_copies, num_lanes)
 
 
 class RdtRouter:
@@ -118,11 +281,13 @@ class RdtRouter:
         names: list[str] | None = None,
         group_lens: list[int] | None = None,
         workers_per_replica: int = 0,
+        producer_lane: list[int] | None = None,
     ) -> None:
         """Build the routing tables from the wire data both engines receive.
 
-        The four table arguments travel together and default together: with all
-        of them empty the router degrades to "every producer holds everything".
+        The table arguments travel together and default together: with all of
+        them empty the router degrades to "every producer holds everything", in
+        one lane.
 
         Args:
             num_producers: Trainer ranks. Owner indices are positions in this
@@ -145,12 +310,16 @@ class RdtRouter:
                 carve spreads this many consumers over an owner set, and every
                 deployment reuses the same carve — see ``producer_for``. 0 (the
                 default) means one deployment, i.e. carve over the whole fleet.
+            producer_lane: Per producer, its lane (``plan_producer_lanes``).
+                Deployment ``d`` reads only from the owners in lane
+                ``d % num_lanes``. None puts every producer in lane 0.
 
         Raises:
             ValueError: ``workers_per_replica`` does not divide
                 ``num_consumers``, so the deployments cannot be uniform and the
                 overlay would map two workers of one deployment onto the same
-                block index.
+                block index; or ``producer_lane`` is not one non-negative
+                entry per producer, or has more lanes than deployments.
         """
         self.num_producers = max(1, num_producers)
         self.num_consumers = max(1, num_consumers)
@@ -164,6 +333,27 @@ class RdtRouter:
                 "per-deployment block carve to be well defined."
             )
         self._owner_sets = [sorted(set(row)) for row in owner_sets] if owner_sets else [list(range(self.num_producers))]
+        self._producer_lane = list(producer_lane) if producer_lane is not None else [0] * self.num_producers
+        if len(self._producer_lane) != self.num_producers:
+            raise ValueError(f"producer_lane has {len(self._producer_lane)} entries for {self.num_producers} producers")
+        if min(self._producer_lane, default=0) < 0:
+            raise ValueError(f"producer_lane has a negative lane: {self._producer_lane[:8]}")
+        self.num_lanes = count_lanes(self._producer_lane)
+        deployments = self.num_consumers // self._block_consumers
+        if self.num_lanes > deployments:
+            raise ValueError(
+                f"producer_lane has {self.num_lanes} lanes for {deployments} deployment(s); "
+                "the trainer planned for a different inference fleet"
+            )
+        # owner class -> lane -> its owners in that lane. Out-of-range owners
+        # are left to validate().
+        self._lane_owners = [
+            [
+                [p for p in row if 0 <= p < self.num_producers and self._producer_lane[p] == k]
+                for k in range(self.num_lanes)
+            ]
+            for row in self._owner_sets
+        ]
         names = list(names or [])
         self.num_groups = len(group_lens) if group_lens else 0
         classes = list(name_owner_class or [])
@@ -234,19 +424,29 @@ class RdtRouter:
 
         With one deployment the width IS the fleet, so this is the historical
         rule unchanged.
+
+        Lanes are the other axis: deployment ``d`` carves over only the owners
+        in lane ``d % num_lanes``, so the deployments' pulls of a name spread
+        over the trainer copies holding it. Sharers (same ``share_group``) still
+        resolve the same producer. One lane is the rule above.
         """
-        own = self.owners(name)
-        if not own:
+        if not self.owners(name):
             raise ValueError(f"{name!r} has no owner")
-        block = assign_producer_indices(len(own), self._block_consumers, consumer_id % self._block_consumers)
+        deployment, worker = divmod(consumer_id, self._block_consumers)
+        own = self._lane_owners[self.class_of(name)][deployment % self.num_lanes]
+        block = assign_producer_indices(len(own), self._block_consumers, worker)
         return own[block[self._group_of.get(name, 0) % len(block)]]
+
+    def share_group(self, consumer_id: int) -> int:
+        """The slot-sharing group ``consumer_id`` routes as (``share_group_of``)."""
+        return share_group_of(consumer_id, self._block_consumers, self.num_lanes)
 
     def validate(self) -> None:
         """Check the ownership tables can be served.
 
         Raises:
-            ValueError: an owner set is empty or out of range, or a class index
-                does not resolve.
+            ValueError: an owner set is empty or out of range, an owner class
+                does not resolve, or a lane holds no owner of an owner set.
         """
         for c, row in enumerate(self._owner_sets):
             if not row:
@@ -254,6 +454,12 @@ class RdtRouter:
             bad = [p for p in row if not 0 <= p < self.num_producers]
             if bad:
                 raise ValueError(f"owner set {c} out of range: {bad}")
+            empty = [k for k, own in enumerate(self._lane_owners[c]) if not own]
+            if empty:
+                raise ValueError(
+                    f"lane(s) {empty} of {self.num_lanes} hold no owner of owner set {c} "
+                    f"({row[:8]}): producer_lane does not partition the producers into full copies"
+                )
         for name, c in self._class_of.items():
             if not 0 <= c < len(self._owner_sets):
                 raise ValueError(
