@@ -154,6 +154,8 @@ def start_skycap(cfg: Any, engine_url: str) -> SkycapServers:
         },
         "sampling_mask": ie.enable_return_sample_support_set,
         "use_raw_content": cfg.skycap.use_raw_content,
+        # skycap renders every prompt, so template options (e.g. a reasoning effort) go to its renderer.
+        "chat_template_kwargs": dict(cfg.generator.chat_template_kwargs or {}) or None,
         "require_api_key": _require_api_key(cfg),
         # A custom rule is imported by each server, under the name the generator finishes with.
         "path_rules": {} if train_paths in BUILTIN_RULES else {train_paths: train_paths},

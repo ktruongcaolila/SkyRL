@@ -29,6 +29,8 @@ Harbor's `TrialConfig`, with defaults from `../harbor/harbor_trial_config/defaul
 `skycap.*` sets the record directory (default `{trainer.export_path}/skycap`),
 the idle TTL, the renderer pool size, which paths train and how agents inside
 remote sandboxes reach skycap ([below](#agents-inside-remote-sandboxes)).
+skycap renders every prompt, so `generator.chat_template_kwargs` (e.g.
+`generator.chat_template_kwargs.reasoning_effort=0.9`) goes to its renderer.
 
 ## Which paths train
 

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
+from skycap.client import FinishResult
 from skycap.env_vars import (
     SKYCAP_EXPOSURE_STOP_GRACE,
     SKYCAP_START_EXPOSURE_TIMEOUT,
@@ -59,6 +60,7 @@ def build_backend(
     sampling_mask: bool = False,
     logprobs_mode: str = "processed_logprobs",
     use_raw_content: bool = False,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
 ) -> Backend:
     """What ``skycap serve`` and ``CaptureService`` run, from the options they share.
 
@@ -81,7 +83,12 @@ def build_backend(
             raise ValueError(
                 f"processor_kwargs must be a mapping (a JSON object), got {type(processor_kwargs).__name__}"
             )
-        renderer = RenderersRenderer(tokenizer, size=renderer_pool_size, processor_kwargs=processor_kwargs)
+        renderer = RenderersRenderer(
+            tokenizer,
+            size=renderer_pool_size,
+            processor_kwargs=processor_kwargs,
+            chat_template_kwargs=chat_template_kwargs,
+        )
     return TokensBackend(
         upstream_url,
         renderer,
@@ -128,6 +135,7 @@ class CaptureService:
         sampling_mask: bool = False,
         logprobs_mode: str = "processed_logprobs",
         use_raw_content: bool = False,
+        chat_template_kwargs: Mapping[str, Any] | None = None,
         record_dir: str | None = None,
         record_mirror: str | RecordMirror | None = None,
         record_mirror_config: Mapping[str, Any] | None = None,
@@ -155,6 +163,7 @@ class CaptureService:
             sampling_mask=sampling_mask,
             logprobs_mode=logprobs_mode,
             use_raw_content=use_raw_content,
+            chat_template_kwargs=chat_template_kwargs,
         )
         self.server = CaptureServer(
             backend,
@@ -222,6 +231,26 @@ class CaptureService:
             return False
         self._thread = None
         return True
+
+    def finish(
+        self,
+        trajectory_id: str,
+        annotations: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        *,
+        paths: str = "all",
+    ) -> FinishResult:
+        """Finish a trajectory from this process, as ``POST /trajectories/{id}/finish`` would.
+
+        Runs on the server's loop, so any thread may call it. Returns once the trajectory is
+        ended and written; raises ``CaptureError`` as the route answers errors.
+        """
+        if self._loop is None:
+            raise RuntimeError("skycap is not running")
+        future = asyncio.run_coroutine_threadsafe(
+            self.server.finish_trajectory(trajectory_id, annotations, paths=paths), self._loop
+        )
+        return future.result(timeout)
 
     def _run(self) -> None:
         try:

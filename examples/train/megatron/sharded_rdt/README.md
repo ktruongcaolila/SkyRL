@@ -51,7 +51,8 @@ and `NUM_STEPS=<n>` to cut a run short.
   that, NIXL silently falls off the LIBFABRIC provider and the transfer is neither
   fast nor representative — check for `Backend LIBFABRIC was instantiated` in the
   engine logs. EFA is commonly reset by node recycles, so re-check after one.
-- **Ray >= 2.56.**
+- **Ray >= 2.58.** Older Ray versions have a Ray Direct Transport race that crashes the
+  producer with SIGSEGV during the initial sync (ray-project/ray#64558).
 - `expert_tensor_parallel_size=1`. At ETP>1 no rank holds a whole expert, so the
   optimized weight source falls back to a slower whole-model export.
 - Weights prefetched into a shared `HF_HOME`, and `DATA_DIR` on shared storage.

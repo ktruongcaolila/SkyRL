@@ -378,10 +378,11 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
     # model's HF config; MegatronWorker fails loud if it resolves to zero while MTP is enabled).
     mcfg.mtp_loss_weight = mtp.loss_weight
     mcfg.mtp_loss_type = mtp.loss_type
-    # The hard-label loss has no teacher distribution for mtp_loss_topk to truncate, so it ignores it.
+    # The hard-label loss has no teacher distribution for mtp_loss_topk to truncate.
     if mtp.loss_type == MTPLossType.HARD_LABEL and mcfg.mtp_loss_topk is not None:
-        logger.warning(
-            "trainer.policy.megatron_config.mtp_loss_topk is ignored with trainer.mtp.loss_type='hard_label'."
+        raise ValueError(
+            f"trainer.policy.megatron_config.mtp_loss_topk={mcfg.mtp_loss_topk} has no effect with "
+            "trainer.mtp.loss_type='hard_label'. Remove mtp_loss_topk or set trainer.mtp.loss_type='distribution'."
         )
 
     # SKYRL_DISABLE_SPEC=1: train the MTP heads, but keep the vLLM rollout plain autoregressive.

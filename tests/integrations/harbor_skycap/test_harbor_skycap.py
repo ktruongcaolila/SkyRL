@@ -623,6 +623,19 @@ def test_the_servers_are_started_with_a_custom_rule_and_without_a_built_in_one(m
     assert len(started) == 2
 
 
+def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch) -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+
+    started = []
+    monkeypatch.setattr(main_harbor_skycap, "start_servers", lambda settings, **_: started.append(settings))
+    cfg = main_harbor_skycap.HarborSkycapConfig()
+    cfg.trainer.algorithm.max_seq_len = 1024
+    main_harbor_skycap.start_skycap(cfg, "http://router")
+    cfg.generator.chat_template_kwargs = {"reasoning_effort": 0.9}
+    main_harbor_skycap.start_skycap(cfg, "http://router")
+    assert [settings["chat_template_kwargs"] for settings in started] == [None, {"reasoning_effort": 0.9}]
+
+
 def test_the_engine_rejects_support_that_does_not_cover_the_completion() -> None:
     support = pack_sample_support(csr(np.zeros((1, TOP_K), dtype=np.int32)))
     body = {
