@@ -4,7 +4,6 @@ uv run --isolated --extra dev pytest tests/train/test_mtp_config.py
 """
 
 import pytest
-from loguru import logger
 from omegaconf import OmegaConf
 
 from skyrl.train.config import (
@@ -198,21 +197,19 @@ def test_mtp_loss_type_parses_from_yaml_and_cli():
 
 
 @pytest.mark.parametrize(
-    ("loss_type", "topk", "warns"),
+    ("loss_type", "topk", "raises"),
     [("hard_label", 256, True), ("hard_label", None, False), ("distribution", 256, False)],
 )
-def test_apply_mtp_config_warns_hard_label_ignores_topk(loss_type, topk, warns):
+def test_apply_mtp_config_refuses_topk_with_hard_label(loss_type, topk, raises):
     cfg = SkyRLTrainConfig()
     cfg.trainer.mtp.enabled = True
     cfg.trainer.mtp.loss_type = loss_type
     cfg.trainer.policy.megatron_config.mtp_loss_topk = topk
-    messages = []
-    handler_id = logger.add(messages.append, level="WARNING")
-    try:
+    if raises:
+        with pytest.raises(ValueError, match="mtp_loss_topk=256 has no effect"):
+            _apply_mtp_config(cfg)
+    else:
         _apply_mtp_config(cfg)
-    finally:
-        logger.remove(handler_id)
-    assert any("mtp_loss_topk is ignored" in m for m in messages) is warns
 
 
 def _megatron_mtp_cfg(loss_type, *, cp=1, pp=1, fused_lm_head=False):

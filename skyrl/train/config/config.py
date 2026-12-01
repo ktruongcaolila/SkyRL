@@ -848,7 +848,7 @@ class MegatronConfig(BaseConfig):
     """If set, use a top-k approximation of the soft-CE draft loss: distill only the teacher's top-k
     tokens (renormalized), ``O(seq*k)`` memory instead of ``O(seq*vocab)`` -- fits at large vocab
     without fragmentation. Reconciled across the TP group, so it scales to any parallel size.
-    ``None`` uses the exact full-vocab loss. Typical: 64-128. Ignored when ``mtp_loss_type="hard_label"``."""
+    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``."""
     mtp_loss_type: str = MTPLossType.HARD_LABEL.value
     """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``."""
     async_dist_ckpt_save: bool = False

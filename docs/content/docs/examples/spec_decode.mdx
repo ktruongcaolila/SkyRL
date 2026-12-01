@@ -65,7 +65,7 @@ The high-level knob:
 | `trainer.mtp.loss_weight` | `0.1` | Weight `w` of the draft loss in `policy_loss + w * draft_loss`. The draft loss is a token mean over the whole mini-batch (every microbatch and DP rank), so each token weighs the same however the mini-batch is split. |
 | `trainer.mtp.loss_type` | `hard_label` | Draft loss. `distribution` distills the policy's full next-token distribution, so it needs CP=1, PP=1 and `trainer.fused_lm_head_logprob=false`. `hard_label` is cross-entropy on the generated tokens and also runs with CP, PP and the fused LM head. |
 
-Megatron-side fields tune the draft loss; most `distribution` runs only need `mtp_loss_topk`. The `hard_label` loss ignores `mtp_loss_topk`:
+Megatron-side fields tune the draft loss; most `distribution` runs only need `mtp_loss_topk`. The `hard_label` loss rejects a set `mtp_loss_topk`:
 
 | Field | Default | Description |
 |---|---|---|
