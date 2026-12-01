@@ -75,6 +75,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON options for a multimodal model's image processor; must match the engine's "
         "mm_processor_kwargs, e.g. '{\"max_pixels\": 1003520}'",
     )
+    tokens.add_argument(
+        "--chat-template-kwargs",
+        type=json.loads,
+        default=None,
+        help="JSON options for the model's chat template, the ones its apply_chat_template takes, "
+        "e.g. '{\"reasoning_effort\": 0.9}'",
+    )
     serve.add_argument(
         "--record-dir",
         default=None,
@@ -148,6 +155,8 @@ def build_server(args: argparse.Namespace) -> CaptureServer:
         raise SystemExit("--record-mirror-config needs --record-mirror")
     if args.record_mirror_config is not None and not isinstance(args.record_mirror_config, dict):
         raise SystemExit("--record-mirror-config must be a JSON object")
+    if args.chat_template_kwargs is not None and not isinstance(args.chat_template_kwargs, dict):
+        raise SystemExit("--chat-template-kwargs must be a JSON object")
     backend = build_backend(
         args.upstream_url,
         mode=args.mode,
@@ -155,6 +164,7 @@ def build_server(args: argparse.Namespace) -> CaptureServer:
         tokenizer=args.tokenizer,
         renderer_pool_size=args.renderer_pool_size,
         processor_kwargs=args.processor_kwargs,
+        chat_template_kwargs=args.chat_template_kwargs,
         model=args.model,
         max_model_len=args.max_model_len,
         sampling_overrides=args.sampling_overrides,

@@ -48,9 +48,12 @@ ALLOWED_OPS = frozenset(SUPPORTED_OPS.values())
 # Ray Direct Transport landed in halves: the actor opt-in
 # ``enable_tensor_transport`` in 2.49, and ``ray.experimental``'s
 # ``register_nixl_memory`` / ``set_target_for_ref`` — which this transport calls
-# directly — in 2.55. The floor is the tested version rather than the earliest
-# one that could import; 2.55 has never been run against.
-RDT_MIN_RAY_VERSION = "2.56.0"
+# directly — in 2.55. The floor is 2.58 because Ray 2.57 and older have a race in
+# ``RDTManager.set_tensor_transport_metadata_and_trigger_queued_operations``: the
+# set call can arrive before the register call, which raises ``KeyError`` and then
+# crashes the actor with SIGSEGV in ``set_direct_transport_metadata`` during the
+# initial sync. Ray 2.58 fixes it (ray-project/ray#64558).
+RDT_MIN_RAY_VERSION = "2.58.0"
 
 
 def check_ray_rdt_version() -> None:
@@ -60,6 +63,8 @@ def check_ray_rdt_version() -> None:
     check the failure is an opaque option-validation error out of
     ``.options(enable_tensor_transport=True)`` (below 2.49) or an ImportError
     raised deep in the first pull, long after init reported success (below 2.55).
+    Below 2.58, a race in Ray Direct Transport metadata registration can crash
+    a producer sidecar with SIGSEGV during the initial sync.
 
     Raises:
         ValueError: the installed Ray predates ``RDT_MIN_RAY_VERSION``.
@@ -72,9 +77,9 @@ def check_ray_rdt_version() -> None:
     current = version.parse(importlib.metadata.version("ray"))
     if current < required:
         raise ValueError(
-            f"The 'sharded_rdt' weight transfer backend requires Ray >= {required}, the version it "
-            f"is tested against; Ray Direct Transport (ray.experimental.register_nixl_memory / "
-            f"set_target_for_ref) needs at least 2.55. Found {current}. "
+            f"The 'sharded_rdt' weight transfer backend requires Ray >= {required}. Ray versions "
+            f"below 2.58 have a Ray Direct Transport race that can crash the producer with SIGSEGV "
+            f"during the initial sync (ray-project/ray#64558). Found {current}. "
             f"Run `pip install -U 'ray>={required}'`."
         )
 

@@ -130,7 +130,8 @@ class TokensBackend:
         """Whether the engine processes images as the renderer does: why not, or None.
 
         Each of the renderer's ``processor_probes`` is rendered here and sent to the engine's
-        ``/v1/chat/completions`` (one token), and the prompt token counts must agree, or the model would see
+        ``/v1/chat/completions`` (one token) with the renderer's ``chat_template_kwargs``, so both sides apply
+        the same template options, and the prompt token counts must agree, or the model would see
         images at another resolution than the engine is configured for. A text-only difference is the chat
         template's, and an engine that doesn't answer can't be compared: both only warn. Equal counts don't
         prove equal pixels, but catch different min/max pixels.
@@ -149,12 +150,16 @@ class TokensBackend:
         if not self.model:
             logger.warning("%s: no model name, so image processing isn't checked against the engine", name)
             return None
+        template_options = dict(getattr(self.renderer, "chat_template_kwargs", None) or {})
         for label, messages in probes:
+            request: dict[str, Any] = {"model": self.model, "messages": messages, "max_tokens": 1}
+            if template_options:
+                request["chat_template_kwargs"] = template_options
             try:
                 ours = len((await asyncio.to_thread(self.renderer.render, messages, None)).token_ids)
                 async with self.session.post(
                     f"{self.engine_url}/v1/chat/completions",
-                    json={"model": self.model, "messages": messages, "max_tokens": 1},
+                    json=request,
                     headers=self._headers(),
                     timeout=aiohttp.ClientTimeout(total=120),
                 ) as up:

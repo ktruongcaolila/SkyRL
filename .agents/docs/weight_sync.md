@@ -483,6 +483,12 @@ rank (pinned to that rank's GPU, sharing its memory over CUDA IPC — this is th
 surface), and the **consumers** (a `ShardedRDTWeightTransferEngine` inside each vLLM
 worker).
 
+`sharded_rdt` requires Ray >= 2.58.0 (`RDT_MIN_RAY_VERSION`, checked by
+`check_ray_rdt_version()` on the trainer and in each consumer). Ray 2.57 and older have a
+race in `RDTManager.set_tensor_transport_metadata_and_trigger_queued_operations`: the set
+call can arrive before the register call, and the sidecar crashes with SIGSEGV during the
+initial sync. Ray 2.58 fixes it (ray-project/ray#64558).
+
 Init is **eager**, in `init_weight_sync_state`, not deferred to the first send: rank 0
 would otherwise block in the inference-side init RPC while the other ranks spin in gather
 collectives, and the sidecars could not finish NIXL agent creation because libfabric's

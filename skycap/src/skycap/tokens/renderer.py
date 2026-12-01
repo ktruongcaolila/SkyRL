@@ -207,6 +207,8 @@ class RenderersRenderer:
         from renderers.base import is_multimodal, load_tokenizer
 
         self.name = tokenizer
+        #: The chat template options every prompt renders with; the engine's probe requests carry them too.
+        self.chat_template_kwargs: dict[str, Any] = dict(chat_template_kwargs or {})
 
         def build() -> tuple[Any, Any]:
             loaded = load_tokenizer(tokenizer)

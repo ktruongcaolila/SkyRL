@@ -264,7 +264,9 @@ def _has_image(messages: list[dict[str, Any]]) -> bool:
     )
 
 
-async def _check_with_probes(chat_tokens: Any, *, model: str | None = "policy") -> tuple[Any, str | None]:
+async def _check_with_probes(
+    chat_tokens: Any, *, model: str | None = "policy", chat_template_kwargs: dict[str, Any] | None = None
+) -> tuple[Any, str | None]:
     """The check of a renderer probing one text and one image prompt, against an engine answering ``chat_tokens``:
     the engine's chat requests, and the ``media_error`` it left."""
     from aiohttp.test_utils import TestServer
@@ -275,6 +277,8 @@ async def _check_with_probes(chat_tokens: Any, *, model: str | None = "policy") 
 
     renderer = FakeRenderer()
     renderer.processor_probes = lambda: [("text", [user("hi")]), ("4x4 image", [look("what?", image("probe", 4))])]  # type: ignore[attr-defined]
+    if chat_template_kwargs is not None:
+        renderer.chat_template_kwargs = chat_template_kwargs  # type: ignore[attr-defined]
     mock = MockEngine()
     mock.chat_tokens = None if chat_tokens is None else lambda messages: chat_tokens(renderer, messages)
     engine_server = TestServer(mock.app())
@@ -302,6 +306,15 @@ async def test_the_check_passes_when_the_engine_processes_images_alike() -> None
     assert error is None
     assert [len(r["messages"]) for r in mock.chat_requests] == [1, 1]
     assert all(r["max_tokens"] == 1 and r["model"] == "policy" for r in mock.chat_requests)
+    assert all("chat_template_kwargs" not in r for r in mock.chat_requests)
+
+
+async def test_the_engine_probes_with_the_renderers_chat_template_kwargs() -> None:
+    # Otherwise an option that changes the prompt (e.g. enable_thinking) fails the text probe, and images go unchecked.
+    mock, error = await _check_with_probes(_rendered, chat_template_kwargs={"enable_thinking": False})
+
+    assert error is None
+    assert [r["chat_template_kwargs"] for r in mock.chat_requests] == [{"enable_thinking": False}] * 2
 
 
 async def test_the_check_refuses_images_an_engine_processes_differently() -> None:
