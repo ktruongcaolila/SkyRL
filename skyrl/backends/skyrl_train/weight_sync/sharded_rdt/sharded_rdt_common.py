@@ -45,6 +45,30 @@ SUPPORTED_OPS: dict[Callable, str] = {
 
 ALLOWED_OPS = frozenset(SUPPORTED_OPS.values())
 
+
+class FrozenList(tuple):
+    """A list argument of a recorded op (``view([..])``, ``x[[..]]``), frozen so the chain stays a hashable
+    FetchKey. ``thaw_op_arg`` turns it back into a list for the replay, so list-vs-tuple semantics are kept."""
+
+
+def freeze_op_arg(a: Any) -> Any:
+    """Freeze the lists in a recorded op argument, at any depth (tuples stay tuples)."""
+    if isinstance(a, list):
+        return FrozenList(freeze_op_arg(x) for x in a)
+    if type(a) is tuple:
+        return tuple(freeze_op_arg(x) for x in a)
+    return a
+
+
+def thaw_op_arg(a: Any) -> Any:
+    """Undo ``freeze_op_arg`` for the replay."""
+    if isinstance(a, FrozenList):
+        return [thaw_op_arg(x) for x in a]
+    if type(a) is tuple:
+        return tuple(thaw_op_arg(x) for x in a)
+    return a
+
+
 # Ray Direct Transport landed in halves: the actor opt-in
 # ``enable_tensor_transport`` in 2.49, and ``ray.experimental``'s
 # ``register_nixl_memory`` / ``set_target_for_ref`` — which this transport calls

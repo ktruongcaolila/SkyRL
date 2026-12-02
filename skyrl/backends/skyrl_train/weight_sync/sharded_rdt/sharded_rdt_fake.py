@@ -20,6 +20,7 @@ import torch
 
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (
     SUPPORTED_OPS,
+    freeze_op_arg,
 )
 
 # ("op_name", positional_args, sorted_kwargs_items). Entries must be hashable so
@@ -257,7 +258,9 @@ class FakeRDTTensor(torch.Tensor):
         with torch._C.DisableTorchFunctionSubclass():
             meta_result = func(meta, *args, **kwargs)
 
-        base_op: OpSpec = (op_name, tuple(args), _freeze_kwargs(kwargs))
+        # A loader may pass lists (KDA's A_log: ``view([..])``); freeze them so the chain stays hashable.
+        frozen_kwargs = {k: freeze_op_arg(v) for k, v in kwargs.items()}
+        base_op: OpSpec = (op_name, freeze_op_arg(tuple(args)), _freeze_kwargs(frozen_kwargs))
 
         # Single-tensor result: one child carrying base_op alone.
         if isinstance(meta_result, torch.Tensor):

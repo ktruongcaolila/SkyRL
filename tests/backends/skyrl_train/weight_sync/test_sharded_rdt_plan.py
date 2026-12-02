@@ -35,6 +35,7 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common impor
     RdtRouter,
     assign_producer_indices,
     buffer_alloc_bytes,
+    thaw_op_arg,
 )
 from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_engine import (  # noqa: E402
     SkyRLShardedRDTWeightTransferEngine,
@@ -219,6 +220,22 @@ class TestFakeOpChains:
             base, index = part._key()[1]
             assert base[0] == op
             assert index == ("__getitem__", (i,), ())
+
+    @pytest.mark.parametrize(
+        "call,real_call",
+        [
+            (lambda t: t.view([6, 4]), lambda r: r.view([6, 4])),  # KDA's A_log loader
+            (lambda t: t[[0, 2]], lambda r: r[[0, 2]]),  # a list index selects rows; a tuple would not
+        ],
+    )
+    def test_list_args_are_frozen_for_hashing_and_thawed_for_the_replay(self, call, real_call):
+        child = call(self._fake())
+        ((op, args, kw),) = child._key()[1]
+        hash(child._key())  # the chain is used as a dict key on both sides
+        real = torch.arange(24.0).reshape(4, 6)
+        replayed = getattr(real, op)(*thaw_op_arg(args), **{k: thaw_op_arg(v) for k, v in kw})
+        assert torch.equal(replayed, real_call(real))
+        assert tuple(child.shape) == tuple(replayed.shape)
 
     def test_op_chain_is_hashable_as_a_fetch_key(self):
         keys = {self._fake().t()._key(), self._fake().t()._key()}

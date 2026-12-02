@@ -59,6 +59,7 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common impor
     count_lanes,
     plan_producer_lanes,
     share_group_of,
+    thaw_op_arg,
 )
 
 ensure_ray_rdt_libfabric()
@@ -733,7 +734,7 @@ class _RDTProducerServer:
             for op, args, kw in chain:
                 if op not in ALLOWED_OPS:
                     raise ValueError(f"{name!r}: disallowed op {op!r}")
-                t = getattr(t, op)(*args, **dict(kw))
+                t = getattr(t, op)(*thaw_op_arg(tuple(args)), **{k: thaw_op_arg(v) for k, v in kw})
             off = (pack_cur + 15) & ~15
             pack_cur = off + t.numel() * t.element_size()
             sliced.append((off, t))
