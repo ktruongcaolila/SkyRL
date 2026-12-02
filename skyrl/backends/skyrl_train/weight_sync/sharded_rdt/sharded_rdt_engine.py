@@ -957,12 +957,20 @@ class SkyRLShardedRDTWeightTransferEngine(
             # params, as the copies are recorded. A FusedMoE under EP still writes its local experts. Buffers need no
             # data, nor does an attention layer's KV-cache scales: a quantized KV cache makes them params, kept at
             # their defaults when the checkpoint has none.
+            from vllm.model_executor.layers.attention import is_deferred_attention_layer
+
             kv_scales = ("q_scale", "k_scale", "v_scale", "prob_scale")
+            # Absorbed MLA registers W_UK_T / W_UV as params of its attention layer, but derives them from
+            # kv_b_proj in process_weights_after_loading, which the finalize reruns after every sync.
+            derived = ("W_UK_T", "W_UV")
             path = {m: n for n, m in self._draft.model.named_modules()}
             unloaded = [
                 path[m]
                 for m in self._draft.unshared.modules()
-                if any(n not in kv_scales for n, _ in m.named_parameters(recurse=False))
+                if any(
+                    n not in kv_scales and not (n in derived and is_deferred_attention_layer(m))
+                    for n, _ in m.named_parameters(recurse=False)
+                )
                 and m not in recorder.copies_by_layer
             ]
             if unloaded:

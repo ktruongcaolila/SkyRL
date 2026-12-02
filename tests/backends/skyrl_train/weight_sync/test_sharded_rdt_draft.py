@@ -252,6 +252,25 @@ def test_bake_refuses_any_unloaded_module_of_a_drafter_that_shares_nothing():
         engine._bake(init_info)
 
 
+class _DraftWithMla(_Draft):
+    """A drafter whose MTP layer holds absorbed MLA with its own rotary embedding (GLM-5.3-Flash): the layer is
+    wholly the drafter's, and after loading it owns W_UV, which no checkpoint name loads."""
+
+    def __init__(self, target):
+        super().__init__(target)
+        self.layers["2"].self_attn = _MlaAttention(torch.nn.Identity())
+
+
+def test_bake_accepts_a_drafter_attention_layer_whose_only_own_params_are_derived():
+    """W_UV is derived from the synced kv_b_proj by the finalize, so the plan writing nothing into it is fine."""
+    names = {**TARGET_NAMES, **DRAFT_NAMES, "layers.2.self_attn.kv_b_proj.weight": [4, 4]}
+    engine, _, draft, init_info = _engine(names, draft_cls=_DraftWithMla)
+    attn = draft.layers["2"].self_attn
+    attn.process_weights_after_loading(torch.float32)  # the boot-time derive registers W_UV as a param
+    assert attn in set(engine._draft.unshared.modules())
+    engine._bake(init_info)
+
+
 def test_bake_accepts_a_drafter_module_with_only_kv_cache_scales():
     engine, _, _, init_info = _engine({**TARGET_NAMES, **DRAFT_NAMES}, draft_cls=_DraftWithKvScales)
     engine._bake(init_info)
