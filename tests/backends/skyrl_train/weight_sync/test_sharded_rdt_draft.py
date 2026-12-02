@@ -13,6 +13,9 @@ import torch
 
 pytest.importorskip("vllm")
 
+from vllm.model_executor.layers.attention_layer_base import (  # noqa: E402
+    AttentionLayerBase,
+)
 from vllm.model_executor.model_loader import reload  # noqa: E402
 from vllm.model_executor.model_loader.reload import (  # noqa: E402
     record_metadata_for_reloading,
@@ -20,6 +23,7 @@ from vllm.model_executor.model_loader.reload import (  # noqa: E402
 from vllm.model_executor.model_loader.weight_utils import (  # noqa: E402
     default_weight_loader,
 )
+from vllm.model_executor.utils import replace_parameter  # noqa: E402
 
 from skyrl.backends.skyrl_train.inference_servers.draft_model import (  # noqa: E402
     attach_draft_model,
@@ -181,6 +185,50 @@ def test_finish_weight_update_restores_the_drafters_moe_kernel_constants_too(mon
     engine.finish_weight_update()
 
     assert restored == [target, draft]
+
+
+class _MlaAttention(torch.nn.Module, AttentionLayerBase):
+    """Absorbed MLA, reduced: ``W_UV`` is derived from ``kv_b_proj`` after loading, as vLLM's MLA attention
+    does (a param through ``replace_parameter``); the rotary embedding is the target's (``get_rope`` cache)."""
+
+    def __init__(self, rotary_emb):
+        super().__init__()
+        self.kv_b_proj = torch.nn.Linear(4, 4, bias=False)
+        self.rotary_emb = rotary_emb
+
+    def get_attn_backend(self):
+        raise NotImplementedError
+
+    def get_kv_cache_spec(self, vllm_config):
+        return None
+
+    def process_weights_after_loading(self, act_dtype):
+        replace_parameter(self, "W_UV", self.kv_b_proj.weight.detach().to(act_dtype).T.contiguous())
+
+
+def test_finish_weight_update_rederives_a_drafter_attention_layer_that_holds_a_target_module(monkeypatch):
+    """The drafter's finalize walks ``unshared`` only, which holds the layer's ``kv_b_proj`` but not the layer
+    (it holds the target's rotary embedding). Without the re-derive, W_UV keeps its boot value after a sync."""
+    engine, target, draft, _ = _engine(TARGET_NAMES)
+    target.rotary_emb = torch.nn.Identity()
+    attn = draft.layers["2"].self_attn = _MlaAttention(target.rotary_emb)
+    engine.skyrl_set_draft_model(draft, SimpleNamespace(dtype=torch.float32))  # re-split with the layer in
+    attn.process_weights_after_loading(torch.float32)  # the boot-time derive
+
+    def finalize(model, model_config):  # the sync lands new weights in what the finalize walks
+        if model is not target:
+            with torch.no_grad():
+                attn.kv_b_proj.weight.add_(1.0)
+
+    monkeypatch.setattr(reload, "finalize_layerwise_reload", finalize)
+    monkeypatch.setattr(patch_moe_kernel_constants, "restore_moe_kernel_constants", lambda model: None)
+    engine.model_config = None
+    engine.drain_pending = lambda: None
+
+    engine.finish_weight_update()
+
+    assert attn not in set(engine._draft.unshared.modules())
+    assert torch.equal(attn.W_UV, attn.kv_b_proj.weight.T)
 
 
 def test_bake_refuses_a_plan_without_drafter_layers():

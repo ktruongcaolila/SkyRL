@@ -712,6 +712,7 @@ class SkyRLShardedRDTWeightTransferEngine(
     def finish_weight_update(self) -> None:
         """Drain the deferred pull/process pipeline (so every layer is fully
         loaded) before finalizing the layerwise reload."""
+        from vllm.model_executor.layers.attention import is_deferred_attention_layer
         from vllm.model_executor.model_loader.reload import (
             finalize_layerwise_reload,
         )
@@ -725,6 +726,14 @@ class SkyRLShardedRDTWeightTransferEngine(
             finalize_layerwise_reload(self.model, self.model_config)
             if self._draft is not None:
                 finalize_layerwise_reload(self._draft.unshared, self._draft.config)
+                # The finalize walks ``unshared`` only. A drafter attention layer that holds a module of the
+                # target (get_rope caches one rotary embedding per process) is not in it, so re-derive what it
+                # computes from its synced weights here, as the finalize does for the layers it reaches:
+                # absorbed MLA's W_UK_T / W_UV from kv_b_proj (GLM-5.3, DeepSeek-V3.2).
+                reached = {id(m) for m in self._draft.unshared.modules()}
+                for layer in self._draft.model.modules():
+                    if id(layer) not in reached and is_deferred_attention_layer(layer):
+                        layer.process_weights_after_loading(self._draft.config.dtype)
             # A sleep for the sync (offload_kv_for_weight_sync) zeroes MoE kernel
             # constants that no reload rebuilds.
             restore_moe_kernel_constants(self.model)

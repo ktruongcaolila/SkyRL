@@ -462,8 +462,10 @@ Three source flavors, chosen by `make_megatron_weight_source` / `make_fsdp_weigh
   skips). Without it every rank materializes the whole model under PP; this is the actual
   OOM fix, measured on Qwen3-32B at tp4/pp2 (70.56 GiB) and tp8/pp2 (73.06 GiB) of 79.18.
 - `RdtMegatronWeightSource` — the whole-model fallback, taken on four conditions
-  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings or MTP; grouped-export
-  archs; `etp != 1`; dense at `pp == 1`).
+  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings; grouped-export
+  archs; `etp != 1`; dense at `pp == 1`). An MTP layer does not demote the source. A model
+  with MTP tasks whose source demotes has no fallback, because the plain source is not
+  group-contiguous with MTP: `make_megatron_weight_source` raises `MtpSourceError`.
 
 **PP/EP locality cannot be shared with the push backends.** It needs per-rank ownership,
 so only a pull backend can consume a PP-local source: NCCL broadcasts from rank 0, IPC
@@ -649,7 +651,10 @@ sessions**: the main model, then the drafter. `sharded_rdt` is the exception (be
   receive engine (`inference_servers/draft_model.attach_draft_model`, over `collective_rpc`, ->
   `skyrl_set_draft_model`); the bake gives the
   names the target's `load_weights` skipped to the drafter's, and the drafter's own modules
-  reload and finalize alongside the target's.
+  reload and finalize alongside the target's. The source refuses a model whose bridge exports
+  copies of the embedding and LM head under the MTP layer's name (DeepSeek-V3, GLM-4.7-Flash:
+  `model.layers.<N>.embed_tokens.weight`, `...shared_head.head.weight`), because they stream
+  outside the MTP group (`MtpAliasNameError`).
 
 The draft source is `MegatronPolicyWorkerBase._build_draft_weight_source`: a
 `MegatronWeightSource` filtered to the MTP block plus the embedding and output layer. The

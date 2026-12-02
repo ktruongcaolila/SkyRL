@@ -231,7 +231,7 @@ def build_trainer_engine(
     draft_source = None
     # Every supported speculative method (MTP) drafts from the policy checkpoint. sharded_rdt needs no
     # draft session: its plan carries the MTP layers, and its engines bake them into the drafter.
-    if ie_cfg.speculative_config is not None and backend != RDT_BACKEND:
+    if getattr(ie_cfg, "speculative_config", None) is not None and backend != RDT_BACKEND:
         draft_source = draft_source_factory(dtype)
 
     init_info, init_payload_fn = _build_sender_init_info(

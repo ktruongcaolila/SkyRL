@@ -13,6 +13,7 @@ Marked `vllm`: `sharded_rdt_base` imports the base ABCs from the wheel.
 """
 
 import importlib
+import sys
 from functools import cached_property
 from types import SimpleNamespace
 
@@ -418,6 +419,8 @@ class TestMtpExperts:
         bridge = SimpleNamespace(_model_bridge=model_bridge, hf_pretrained=None)
         return MegatronStackedWeightSource(bridge, module=None, dtype=torch.bfloat16)
 
+    _ALIAS_SUFFIXES = ("embed_tokens.weight", "shared_head.head.weight")
+
     @staticmethod
     def _mg_names(n_layers, n_mtp, moe, hybrid=False):
         """Megatron names of a tiny model: a few decoder layers, then ``n_mtp`` MTP layers.
@@ -453,17 +456,23 @@ class TestMtpExperts:
         "bridge, n_mtp, moe, hybrid",
         [
             ("glm_moe_dsa.glm5_bridge.GLM5Bridge", 1, True, True),  # the head is model.layers.<num_hidden_layers>
+            # No head: the hybrid stack still puts HF layer n's experts in Megatron layer 2n+1.
+            ("glm_moe_dsa.glm5_bridge.GLM5Bridge", 0, True, True),
             ("deepseek.deepseek_v3_bridge.DeepSeekV3Bridge", 1, True, False),
+            ("glm.glm47_flash_bridge.GLM47FlashBridge", 1, True, False),
             ("qwen.qwen3_next_bridge.Qwen3NextBridge", 1, True, False),  # mtp.layers.0, and un-indexed mtp.fc etc.
             ("mimo.mimo_bridge.MimoBridge", 2, False, False),  # model.mtp_layers.<i>: no ".layers."
         ],
     )
     def test_the_walk_is_the_partition_for_each_bridges_mtp_names(self, bridge, n_mtp, moe, hybrid):
-        """Through the real mapping registry, at pp=1: the walk's batches are ``layerwise_groups`` over its
-        metadata, head included, and every name the tasks map to is sent once, with no layer's experts
-        keyed onto another's."""
+        """Through the real mapping registry and export hook, at pp=1: the walk's batches are ``layerwise_groups``
+        over its metadata, head included, and every name the tasks map to is sent once, with no layer's experts
+        keyed onto another's. The DeepSeek-V3 and GLM-4.7-Flash hooks add copies of the embedding and LM head
+        under the MTP layer's name, outside its group: the walk refuses those."""
         pytest.importorskip("megatron.bridge", reason="needs the megatron extra")
         from megatron.bridge.models.conversion.utils import extract_sort_key
+
+        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
 
         module, cls = bridge.rsplit(".", 1)
         bridge_cls = getattr(importlib.import_module(f"megatron.bridge.models.{module}"), cls)
@@ -475,14 +484,31 @@ class TestMtpExperts:
             hf = reg.megatron_to_hf_lookup(task.global_param_name).hf_param
             return list(hf.values()) if isinstance(hf, dict) else [hf]
 
+        # The checkpoints of these families hold the MTP layer's copies of the embedding and LM head, which is
+        # the condition of the DeepSeek-V3 hook.
+        aliases = [f"model.layers.{3 + i}.{s}" for i in range(n_mtp) for s in self._ALIAS_SUFFIXES]
+        hf_state_dict = dict.fromkeys(aliases)
+
+        def exported_names(task):
+            """What the bridge streams for a task: its mapped names, then whatever the export hook adds."""
+            converted = {name: torch.zeros(2, 2) for name in hf_names(task)}
+            return list(bridge_obj.maybe_modify_converted_hf_weight(task, converted, hf_state_dict))
+
         # In the bridge's own task order, which streams mtp.layers.<i> with decoder layer i.
         mg_names = sorted(self._mg_names(3, n_mtp, moe, hybrid), key=extract_sort_key)
         tasks = [SimpleNamespace(param_name=n, global_param_name=n, param_weight=torch.zeros(4, 2)) for n in mg_names]
         src = self._source_with_registry(reg)
         src._bridge.get_conversion_tasks = lambda module: tasks
         src._bridge._model_bridge.stream_weights_megatron_to_hf = lambda *args, conversion_tasks, **kwargs: (
-            (name, torch.zeros(2)) for t in conversion_tasks for name in hf_names(t)
+            (name, torch.zeros(2)) for t in conversion_tasks for name in exported_names(t)
         )
+        streamed = {name for t in tasks for name in exported_names(t)}
+        if cls in ("DeepSeekV3Bridge", "GLM47FlashBridge"):
+            assert streamed.issuperset(aliases)
+            with pytest.raises(rdt_send.MtpAliasNameError, match="embed_tokens"):
+                src.metadata
+            return
+        assert not streamed.intersection(aliases)
 
         meta = [m.name for m in src.metadata]
         assert [names for names, _ in src.iter_groups()] == layerwise_groups(meta)
@@ -513,6 +539,36 @@ class TestMtpExperts:
         bridge = SimpleNamespace(get_conversion_tasks=lambda module: tasks)
         assert isinstance(rdt_send.make_megatron_weight_source(bridge, None, torch.bfloat16), _Stacked)
         tasks.pop()  # no MTP head: a dense model at pp == 1 keeps the plain source
+        assert isinstance(
+            rdt_send.make_megatron_weight_source(bridge, None, torch.bfloat16), rdt_send.RdtMegatronWeightSource
+        )
+
+    def test_a_demoted_source_with_an_mtp_head_raises(self, monkeypatch):
+        """A demoted source falls back to the plain source, which is not group-contiguous with MTP. With an MTP
+        head the factory raises and names the layout; without one it still falls back."""
+        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
+
+        class _Demoted:
+            _EXPERT_PRED = rdt_send.MegatronStackedWeightSource._EXPERT_PRED
+            _demoted = True  # as after held_names() finds a gather group on two pipeline stages
+
+            def __init__(self, bridge, module, dtype):
+                pass
+
+            def held_names(self):
+                return None
+
+        monkeypatch.setattr(rdt_send, "MegatronStackedWeightSource", _Demoted)
+        tasks = [
+            self._task("decoder.layers.0.mlp.experts.linear_fc1.weight0"),
+            self._task("mtp.layers.0.eh_proj.weight"),
+        ]
+        for t in tasks:
+            t.mapping = SimpleNamespace()
+        bridge = SimpleNamespace(get_conversion_tasks=lambda module: tasks)
+        with pytest.raises(rdt_send.MtpSourceError, match="pipeline parallel size > 1"):
+            rdt_send.make_megatron_weight_source(bridge, None, torch.bfloat16)
+        tasks.pop()  # no MTP head: the demoted source falls back to the plain source
         assert isinstance(
             rdt_send.make_megatron_weight_source(bridge, None, torch.bfloat16), rdt_send.RdtMegatronWeightSource
         )
@@ -618,6 +674,7 @@ class TestMtpExperts:
         src._expert_names, src._layer_geom, src._my_ep_rank = {}, {}, 0
         src._bridge, src._module = SimpleNamespace(hf_pretrained=None), None
         src._build_export_plan = lambda: ([], {("model.layers", layer): lay(layer) for layer in (2, 3, 4)}, None)
+        src._mtp_layer_names = lambda non_expert, layers: (set(), set())  # this stream has no alias names
         stream_fn = lambda *args, **kwargs: iter(stream)  # noqa: E731
         src._prepared_model_bridge = lambda: SimpleNamespace(stream_weights_megatron_to_hf=stream_fn)
         src._expert_names_for = lambda lay, E: [
@@ -628,7 +685,9 @@ class TestMtpExperts:
         groups.append(["model.norm.weight", "lm_head.weight", *tail])
         src._group_index_of_name = {n: gi for gi, g in enumerate(groups) for n in g}
         src._owned_group_idx = list(range(len(groups)))
-        monkeypatch.setattr(rdt_send, "_pp_local_export_ctx", contextlib.nullcontext)
+        # The walk enters megatron-bridge's skip_pp_broadcast(); this test runs without the bridge installed.
+        bridge_mapping = SimpleNamespace(MegatronParamMapping=SimpleNamespace(skip_pp_broadcast=contextlib.nullcontext))
+        monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.param_mapping", bridge_mapping)
         monkeypatch.setattr(rdt_send, "_qkv_index_device_ctx", contextlib.nullcontext)
         return [
             (
