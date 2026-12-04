@@ -20,6 +20,8 @@ docs/public/api-ref/
 
 # .env files inside directories can be ignored
 /skyrl-gym/.env 
+# Per-run worker env file of the GLM-5.3 spec-decode recipe; it can hold credentials.
+/examples/train/spec_decode/.glm5.3_specdecode.*.env
 
 /skyrl-gym/.venv
 

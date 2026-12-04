@@ -135,8 +135,11 @@ ROUTER_POLICY=sticky_least_loaded
 # Settings SkyRL does not forward to the Ray workers (your NCCL / EFA settings, WANDB_API_KEY, HF_TOKEN) go in
 # EXTRA_ENV_FILE=/path/to/.env. The script copies it to an env file next to itself and passes that with
 # `uv run --env-file`, which Ray's uv hook replays on every worker, so keep the checkout at the same path on every node.
-WORKER_ENV_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.glm5.3_specdecode.env"
-: > "$WORKER_ENV_FILE"
+# The copy can hold credentials: mktemp creates it readable by its owner only (mode 0600) and with a name of its own
+# per run, and the script removes it when the run ends. A worker that starts later in the run still needs the file,
+# so it stays until then.
+WORKER_ENV_FILE="$(mktemp "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.glm5.3_specdecode.XXXXXX.env")" || exit 1
+trap 'rm -f "$WORKER_ENV_FILE"' EXIT
 if [ -n "${EXTRA_ENV_FILE:-}" ]; then cat "$EXTRA_ENV_FILE" >> "$WORKER_ENV_FILE"; fi
 
 uv run --isolated --extra megatron --env-file "$WORKER_ENV_FILE" -m examples.train.algorithms.dapo.main_dapo \

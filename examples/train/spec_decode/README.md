@@ -45,7 +45,7 @@ bash examples/train/spec_decode/run_search_megatron_mimo_7b_specdecode.sh
 
 **Ray cluster.** Start Ray on all 8 nodes and launch from the head node, as in the [installation docs](https://docs.skyrl.ai/docs/getting-started/installation). Set `RAY_RUNTIME_ENV_HOOK=ray._private.runtime_env.uv_runtime_env_hook.hook` so every worker re-runs `uv run`.
 
-Settings SkyRL does not forward to the workers (your NCCL / EFA settings, `WANDB_API_KEY`, `HF_TOKEN`) go in `EXTRA_ENV_FILE=/path/to/.env`. The script copies it to an env file next to itself and passes that with `uv run --env-file`. Ray replays it on every worker, so keep the checkout at the same path on every node (a shared checkout). The checkpoint and data must also be at the same path on every node.
+Settings SkyRL does not forward to the workers (your NCCL / EFA settings, `WANDB_API_KEY`, `HF_TOKEN`) go in `EXTRA_ENV_FILE=/path/to/.env`. The script copies it to an env file next to itself and passes that with `uv run --env-file`. The copy is readable by its owner only, has its own name per run, and is removed when the run ends. Ray replays it on every worker, so keep the checkout at the same path on every node (a shared checkout). The checkpoint and data must also be at the same path on every node.
 
 Until they are merged, the recipe needs the MTP training PRs on top of `main`: #2758 (draft loss under CP / PP / fused LM head), #2760 (CP roll all-gather), #2762 (drafter sync over `sharded_rdt`; it also keys `sharded_rdt`'s stacked source by checkpoint layer, which GLM-5's hybrid stack needs even without MTP) and #2763 (fused LM head on HybridModel). They apply in that order.
 
