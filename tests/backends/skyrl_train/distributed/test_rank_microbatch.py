@@ -29,6 +29,9 @@ from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (  #
     build_rank_microbatch,
     recover_canonical_layout,
 )
+from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (  # noqa: E402
+    TokenLayout,
+)
 from skyrl.backends.skyrl_train.training_batch import TensorList  # noqa: E402
 from skyrl.backends.skyrl_train.utils.packed_tensor import (  # noqa: E402
     PackedTensor,
@@ -301,8 +304,40 @@ def test_sparse_metadata_is_staged_in_the_same_rank_layout_as_targets(packed, cp
         else:
             expected = canonical[:, :-1]
         torch.testing.assert_close(microbatch.loss_inputs.active_mask, expected)
+        covered = torch.zeros(expected.numel() if packed else canonical.numel(), dtype=torch.bool)
+        for start, end in microbatch.loss_inputs.active_spans:
+            covered[start:end] = True
+        reference = expected if packed else canonical
+        assert bool((~reference.reshape(-1) | covered).all())
         uploaded = microbatch.to("cpu")
         torch.testing.assert_close(uploaded.loss_inputs.active_mask, expected)
+        assert uploaded.loss_inputs.active_spans == microbatch.loss_inputs.active_spans
+
+
+@pytest.mark.parametrize("mtp,mtp_hard_label", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_sparse_spans_select_the_rows_whose_rolled_target_is_trained(cp_size, mtp, mtp_hard_label):
+    """Each CP rank's mask and spans mark exactly its positions whose pre-rolled target is a trained token."""
+    host = _host()
+    host.loss.real_sample_mask = torch.ones(host.batch_size, dtype=torch.bool)
+    # The canonical tokens the loss trains: the response tokens under the loss mask.
+    trained = torch.zeros_like(host.attention_mask, dtype=torch.bool)
+    trained[:, -host.num_actions :] = host.loss.loss_mask.bool()
+    trained_ids = []
+    for cp_rank in range(cp_size):
+        view = _view(cp_size=cp_size, cp_rank=cp_rank, block_sparse=True, mtp=mtp, mtp_hard_label=mtp_hard_label)
+        loss_inputs = build_rank_microbatch(host, *view).loss_inputs
+        layout = TokenLayout.build(host.attention_mask, packed=True, tp_size=1, cp_size=cp_size, cp_rank=cp_rank)
+        expected = layout.place(trained, False, next_token=True)
+        assert loss_inputs.active_mask.shape == loss_inputs.packed_targets.shape
+        torch.testing.assert_close(loss_inputs.active_mask, expected)
+        rows = torch.zeros(expected.numel(), dtype=torch.bool)
+        for start, end in loss_inputs.active_spans:
+            rows[start:end] = True
+        assert bool((~expected.reshape(-1) | rows).all())
+        trained_ids.append(loss_inputs.packed_targets[loss_inputs.active_mask])
+    # Across the CP ranks, every trained token is scored exactly once.
+    assert sorted(torch.cat(trained_ids).tolist()) == sorted(host.sequences[trained].tolist())
 
 
 def test_packed_mtp_gets_packed_positions_and_the_real_rows_token_mask():

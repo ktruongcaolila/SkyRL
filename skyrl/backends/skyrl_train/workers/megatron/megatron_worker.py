@@ -158,6 +158,7 @@ from skyrl.env_vars import SKYRL_MEGATRON_RANDOM_INIT, SKYRL_WORKER_NCCL_TIMEOUT
 from skyrl.tinker import types
 from skyrl.train.config.config import MegatronDDPConfig, get_config_as_dict
 from skyrl.train.dataset.replay_buffer import Experience
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils.utils import update_model_config
 from skyrl.utils.tok import get_tokenizer
 
@@ -1019,8 +1020,12 @@ class MegatronWorker:
         # host: build_rank_microbatch selects this rank's rows/slots, and the upload widens to int32.
         routes = experience.rollout_expert_indices if self.enable_router_replay else None
         if scores_only:
-            # Sample-support replay validates loss-active targets against the captured support.
-            loss = LossTensors(loss_mask=experience.loss_mask if self.enable_sample_support_replay else None)
+            # Sparse scoring and sample-support replay both derive active rows from this mask.
+            reads_loss_mask = (
+                self.enable_sample_support_replay
+                or self.cfg.fused_lm_head_logprob_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
+            )
+            loss = LossTensors(loss_mask=experience.loss_mask if reads_loss_mask else None)
         else:
             loss = LossTensors(
                 old_action_log_probs=experience.action_log_probs,

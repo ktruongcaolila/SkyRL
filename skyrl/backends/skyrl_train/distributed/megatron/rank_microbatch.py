@@ -20,6 +20,11 @@ import torch
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.moe.router_replay import RouterReplay
 
+from skyrl.backends.skyrl_train.distributed.megatron.active_spans import (
+    ActiveSpans,
+    build_packed_active_metadata,
+    build_unpacked_active_metadata,
+)
 from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     get_model_config,
     packed_seq_params_for,
@@ -285,8 +290,10 @@ class LossInputs(LossTensors):
     # rolls them by its own shift, so its targets are right across CP chunk boundaries.
     mtp_packed_sequences: Optional[torch.Tensor] = None
     sample_support: Optional[PreparedSampleSupport] = None
-    # Block-sparse fused LM head: the positions whose next token is trained, in the logits' layout.
+    # Block-sparse fused LM head: the positions whose next token is trained, in the logits' layout, and
+    # the ordered row spans covering them that the backward's d-hidden GEMMs are restricted to.
     active_mask: Optional[torch.Tensor] = None
+    active_spans: Optional[ActiveSpans] = None
 
     @property
     def packed(self) -> bool:
@@ -386,18 +393,6 @@ def _sequence_parallel_chunk(mask: torch.Tensor, view: RankView) -> torch.Tensor
     return mask[:, view.tp_rank * chunk : (view.tp_rank + 1) * chunk].contiguous()
 
 
-def _build_active_mask(loss_mask: torch.Tensor, num_actions: int, sequence_length: int) -> torch.Tensor:
-    """Expand the action loss mask into prediction-row coordinates."""
-    if loss_mask.dim() != 2 or loss_mask.shape[1] != num_actions:
-        raise ValueError(f"Expected loss_mask shape [batch, {num_actions}], got {tuple(loss_mask.shape)}")
-    if num_actions > sequence_length - 1:
-        raise ValueError(f"num_actions={num_actions} exceeds the {sequence_length - 1} prediction rows")
-    active_mask = torch.zeros((loss_mask.shape[0], sequence_length - 1), dtype=torch.bool, device=loss_mask.device)
-    if num_actions > 0:
-        active_mask[:, -num_actions:] = loss_mask > 0
-    return active_mask
-
-
 def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: MicrobatchFeatures) -> RankMicrobatch:
     """Derive, on the host, everything this rank consumes from one microbatch."""
     sequences = host.sequences
@@ -494,13 +489,13 @@ def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: Microb
     if features.block_sparse:
         if loss_inputs.loss_mask is None:
             raise ValueError("The triton_block_sparse fused LM-head backend requires a loss mask")
-        active_mask = _build_active_mask(loss_inputs.loss_mask, num_actions, loss_inputs.seq_len)
-        # Packed, position ``t`` predicts token ``t + 1`` of its segment, like the rolled targets.
-        loss_inputs.active_mask = (
-            layout.place(torch.nn.functional.pad(active_mask, (0, 1), value=False), False)
-            if features.packed
-            else active_mask
-        )
+        # Packed, the mask and spans are this CP rank's, aligned with its rolled next-token targets.
+        if features.packed:
+            active = build_packed_active_metadata(loss_inputs.loss_mask, num_actions, layout)
+        else:
+            active = build_unpacked_active_metadata(loss_inputs.loss_mask, num_actions, loss_inputs.seq_len)
+        loss_inputs.active_mask = active.active_mask
+        loss_inputs.active_spans = active.active_spans
     if sample_support is not None:
         loss_inputs.sample_support = prepare_sample_support_inputs(
             sequences, loss_inputs.loss_mask, sample_support, num_actions, layout
