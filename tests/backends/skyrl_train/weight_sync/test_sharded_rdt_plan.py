@@ -220,6 +220,30 @@ class TestFakeOpChains:
             assert base[0] == op
             assert index == ("__getitem__", (i,), ())
 
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda t: t.view([6, 4]),  # KDA's A_log loader
+            lambda t: t.reshape([3, 8]),
+            lambda t: t.permute([1, 0]),
+            lambda t: t.permute(dims=[1, 0]),
+        ],
+        ids=["view", "reshape", "permute", "permute-kwarg"],
+    )
+    def test_a_list_shape_is_recorded_as_a_tuple(self, call):
+        child = call(self._fake())
+        ((op, args, kw),) = child._key()[1]
+        hash(child._key())  # the chain is used as a dict key on both sides
+        real = torch.arange(24.0).reshape(4, 6)
+        replayed = getattr(real, op)(*args, **dict(kw))  # as the producer replays it
+        assert torch.equal(replayed, call(real))
+        assert tuple(child.shape) == tuple(replayed.shape)
+
+    @pytest.mark.parametrize("index", [[0, 2], (slice(None), [0, 2])], ids=["list", "list-in-tuple"])
+    def test_a_list_index_is_a_gather_and_raises(self, index):
+        with pytest.raises(_UnsupportedFakeOp, match="gather"):
+            self._fake()[index]
+
     def test_op_chain_is_hashable_as_a_fetch_key(self):
         keys = {self._fake().t()._key(), self._fake().t()._key()}
         assert len(keys) == 1, "equal chains must collapse — they dedup pull keys"
