@@ -539,23 +539,6 @@ class MegatronWorker:
         for k, v in transformer_config_kwargs.items():
             setattr(provider, k, v)
 
-        # SkyRL's mHC (hyper-connection) layer was written when megatron-core rejected mHC models
-        # under full activation recompute, and it does not implement the mHC recompute managers
-        # that selective recompute with "mhc" in recompute_modules needs. So downgrade full
-        # recompute to selective recompute of the remaining modules. megatron-core allows full
-        # recompute with its own mHC layer since NVIDIA/Megatron-LM#7521; this block goes when
-        # GLM-5.3-Flash moves to that layer (see patches/megatron/README.md).
-        if getattr(provider, "enable_mhc_connections", False) and provider.recompute_granularity == "full":
-            provider.recompute_granularity = "selective"
-            provider.recompute_modules = [m for m in (provider.recompute_modules or ["core_attn"]) if m != "mhc"]
-            provider.recompute_method = None
-            provider.recompute_num_layers = None
-            logger.info(
-                "Hyper-connection model: activation recompute downgraded from full to selective "
-                f"(recompute_modules={provider.recompute_modules}); mHC is not compatible with "
-                "full recompute."
-            )
-
         drop_unsupported_recompute_modules(provider)
 
         # megatron bridge resolves the HF config's `layer_types` into an explicit per-layer list
