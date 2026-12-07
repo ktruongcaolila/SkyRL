@@ -34,6 +34,13 @@ MODES = {
     "full": dict(
         recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1, recompute_modules=None
     ),
+    # Two layers per checkpoint: the n-stream residual crosses a layer boundary inside the recomputed region.
+    "full_uniform2": dict(
+        recompute_granularity="full", recompute_method="uniform", recompute_num_layers=2, recompute_modules=None
+    ),
+    "full_block2": dict(
+        recompute_granularity="full", recompute_method="block", recompute_num_layers=2, recompute_modules=None
+    ),
     "selective": dict(
         recompute_granularity="selective",
         recompute_method=None,
@@ -157,7 +164,7 @@ def _gradients_by_mode(replay: bool, config_dir: str) -> dict:
     out = {"none": {"loss": loss, "peak_gib": peak, "n_grads": len(ref)}}
     out["noise"] = {"loss": loss2, "rel_l2": rel_l2(ref, ref2)}
     del baseline, ref2
-    for mode in ("full", "selective"):
+    for mode in [m for m in MODES if m != "none"]:
         model = build(mode)
         model.load_state_dict(weights, strict=False)
         for k, v in model.state_dict().items():
@@ -177,7 +184,7 @@ def test_full_recompute_matches_no_recompute(ray_init_fixture, tmp_path, replay)
     print(f"gradients vs no recompute (replay={replay}): {json.dumps(out, indent=1)}")
     # A gradient bug in recompute (a stale residual stream, a re-routed MoE) is O(1); kernel noise is ~1-3%.
     bound = max(3 * out["noise"]["rel_l2"], 0.03)
-    for mode in ("full", "selective"):
+    for mode in [m for m in MODES if m != "none"]:
         assert out[mode]["rel_l2"] < bound, (mode, out)
         assert abs(out[mode]["loss"] - out["none"]["loss"]) < 1e-3 * abs(out["none"]["loss"]), (mode, out)
     # Whole-layer checkpointing keeps only each layer's input; without it, this fell back to no recompute.
