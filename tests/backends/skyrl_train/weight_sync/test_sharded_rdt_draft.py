@@ -274,6 +274,27 @@ def test_bake_accepts_a_drafter_attention_layer_whose_only_own_params_are_derive
     assert attn.W_UV is w_uv
 
 
+class _DraftWithMlaSink(_DraftWithMla):
+    """Its MLA layer is also built with a param (an attention sink) that no checkpoint name loads."""
+
+    def __init__(self, target):
+        super().__init__(target)
+        self.layers["2"].self_attn.sink = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+
+
+def test_bake_refuses_a_drafter_attention_layer_param_no_name_loads():
+    """The model format holds every param the layer is built with, so one no name loads still fails the bake,
+    after the restore."""
+    names = {**TARGET_NAMES, **DRAFT_NAMES, "layers.2.self_attn.kv_b_proj.weight": [4, 4]}
+    engine, target, draft, init_info = _engine(names, draft_cls=_DraftWithMlaSink)
+    attn = draft.layers["2"].self_attn
+    attn.process_weights_after_loading(torch.float32)
+    with pytest.raises(RuntimeError, match=r"drafter's \['layers.2.self_attn'\]"):
+        engine._bake(init_info)
+    assert not any(p.is_meta for p in [*target.parameters(), *draft.parameters()])
+    assert "W_UV" in dict(attn.named_parameters())
+
+
 def test_bake_accepts_a_drafter_module_with_only_kv_cache_scales():
     engine, _, _, init_info = _engine({**TARGET_NAMES, **DRAFT_NAMES}, draft_cls=_DraftWithKvScales)
     engine._bake(init_info)
