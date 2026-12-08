@@ -949,28 +949,32 @@ class SkyRLShardedRDTWeightTransferEngine(
                     # Every name of the module shares ONE list, so identity
                     # dedups them back to one module at plan time.
                     self._name_to_plan[c.src[0]] = copies
-            for reload_root, _loader in passes:
-                self._restore_after_dry_run(reload_root)
-        if self._draft is not None:
             # A drafter module the plan writes nothing into (no MTP layers, or an unshared embedding or LM head whose
             # names the target consumed) would keep drafting with its boot weights. Checked per module that owns
             # params, as the copies are recorded. A FusedMoE under EP still writes its local experts. Buffers need no
             # data, nor does an attention layer's KV-cache scales: a quantized KV cache makes them params, kept at
-            # their defaults when the checkpoint has none.
-            kv_scales = ("q_scale", "k_scale", "v_scale", "prob_scale")
-            path = {m: n for n, m in self._draft.model.named_modules()}
-            unloaded = [
-                path[m]
-                for m in self._draft.unshared.modules()
-                if any(n not in kv_scales for n, _ in m.named_parameters(recurse=False))
-                and m not in recorder.copies_by_layer
-            ]
-            if unloaded:
-                raise RuntimeError(
-                    f"Sharded RDT: the trainer's plan loads nothing into the spec-decode drafter's {unloaded}, which "
-                    "would keep drafting with their boot weights. Train the policy's MTP head (trainer.mtp), and "
-                    "share any module the target also loads."
-                )
+            # their defaults when the checkpoint has none. Checked while the dry run holds each layer in model format
+            # (vLLM's metadata from before process_weights_after_loading), so a tensor a layer derives after loading,
+            # such as absorbed MLA's W_UK_T / W_UV, is not there to flag; the finalize rebuilds it. Raised after the
+            # restore, so a failed bake leaves the models restored.
+            unloaded: list[str] = []
+            if self._draft is not None:
+                kv_scales = ("q_scale", "k_scale", "v_scale", "prob_scale")
+                path = {m: n for n, m in self._draft.model.named_modules()}
+                unloaded = [
+                    path[m]
+                    for m in self._draft.unshared.modules()
+                    if any(n not in kv_scales for n, _ in m.named_parameters(recurse=False))
+                    and m not in recorder.copies_by_layer
+                ]
+            for reload_root, _loader in passes:
+                self._restore_after_dry_run(reload_root)
+        if unloaded:
+            raise RuntimeError(
+                f"Sharded RDT: the trainer's plan loads nothing into the spec-decode drafter's {unloaded}, which "
+                "would keep drafting with their boot weights. Train the policy's MTP head (trainer.mtp), and "
+                "share any module the target also loads."
+            )
 
         # Names whose copy_ fired during the bake. Names not in here no-op for
         # this worker (e.g. foreign-EP experts) and are skipped; live names that
