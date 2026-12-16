@@ -57,6 +57,7 @@ SELECTIVE_RECOMPUTE = dict(
     moe_router_topk=2,
     moe_ffn_hidden_size=64,
     moe_grouped_gemm=True,
+    moe_token_dispatcher_type="alltoall",  # newer megatron-core refuses allgather with variable_seq_lengths
     moe_router_score_function="sigmoid",
     moe_router_enable_expert_bias=True,
     moe_router_load_balancing_type="none",  # no aux loss: it applies in train mode only (the repeated layer's)
