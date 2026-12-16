@@ -54,7 +54,9 @@ from skyrl.train.config.config import (
     MTPLossType,
     SkyRLTrainConfig,
     get_config_as_dict,
+    require_mtp_for_distribution_loss,
 )
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils import deadline
 from skyrl.utils.tok import check_is_vlm
 
@@ -292,29 +294,21 @@ def validate_megatron_cfg(cfg: SkyRLTrainConfig):
             cfg.generator.inference_engine.enable_return_routed_experts
         ), "rollout router replay (r3) is only supported when enable_return_routed_experts is True"
 
-    # The MTP draft loss's parallelism limits, per loss type. Read trainer.mtp.loss_type: validate_cfg runs this
-    # before _apply_mtp_config copies it to megatron_config.mtp_loss_type.
+    # Under the fused LM head the distribution draft loss scores hidden states through the Triton kernel, which
+    # takes the policy's as a soft target. Read trainer.mtp.loss_type: validate_cfg runs this before
+    # _apply_mtp_config copies it to megatron_config.mtp_loss_type.
     mtp = cfg.trainer.mtp
-    mcfg = policy_cfg.megatron_config
-    if mtp.enabled and mtp.loss_type == MTPLossType.DISTRIBUTION:
-        # It distills the full main logits: its teacher / label rolls are CP-unaware, the MTP block's ids are laid
-        # out per stage, and the fused LM head never builds those logits.
-        if mcfg.context_parallel_size > 1:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support context_parallel_size > 1: its teacher / "
-                "label roll is CP-unaware. Use trainer.mtp.loss_type='hard_label'."
-            )
-        if mcfg.pipeline_model_parallel_size > 1:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support pipeline_model_parallel_size > 1. "
-                "Use trainer.mtp.loss_type='hard_label'."
-            )
-        if cfg.trainer.fused_lm_head_logprob:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support trainer.fused_lm_head_logprob=true: the fused "
-                "path skips the output-layer matmul, so there are no main logits to use as the draft teacher. Use "
-                "trainer.mtp.loss_type='hard_label', or disable fused_lm_head_logprob."
-            )
+    if (
+        mtp.enabled
+        and mtp.loss_type == MTPLossType.DISTRIBUTION
+        and cfg.trainer.fused_lm_head_logprob
+        and cfg.trainer.fused_lm_head_logprob_backend == FusedLmHeadBackend.TORCH
+    ):
+        raise ValueError(
+            "trainer.mtp.loss_type='distribution' with trainer.fused_lm_head_logprob=true needs "
+            "trainer.fused_lm_head_logprob_backend='triton' or 'triton_block_sparse' (the torch backend has no soft "
+            "target). Or use trainer.mtp.loss_type='hard_label'."
+        )
 
     worker_configs = [(cfg.trainer.policy, "policy"), (cfg.trainer.ref, "ref")]
     for config, worker_type in worker_configs:
@@ -355,9 +349,18 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
     """
     mtp = cfg.trainer.mtp
     mcfg = cfg.trainer.policy.megatron_config
+    # MTPConfig rejects loss_type='distribution' with MTP off when it is built; check again for fields set after
+    # that, and for the Megatron-side field, which this function overwrites only when MTP is on.
+    require_mtp_for_distribution_loss("trainer.mtp.loss_type", mtp.loss_type, mtp.enabled)
+    require_mtp_for_distribution_loss("trainer.policy.megatron_config.mtp_loss_type", mcfg.mtp_loss_type, mtp.enabled)
     if not mtp.enabled:
         if mtp.lr is not None:
             logger.warning("trainer.mtp.lr is ignored: trainer.mtp.enabled=false, so no MTP heads are trained.")
+        if mcfg.mtp_loss_topk is not None:
+            logger.warning(
+                "trainer.policy.megatron_config.mtp_loss_topk is ignored: trainer.mtp.enabled=false, so no MTP heads "
+                "are trained."
+            )
         # Explicit 0 force-disables MTP even on MTP-capable models.
         mcfg.mtp_num_layers = 0
         return
@@ -383,6 +386,12 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
         raise ValueError(
             f"trainer.policy.megatron_config.mtp_loss_topk={mcfg.mtp_loss_topk} has no effect with "
             "trainer.mtp.loss_type='hard_label'. Remove mtp_loss_topk or set trainer.mtp.loss_type='distribution'."
+        )
+    # The fused-LM-head distribution loss is exact without materializing the logits, so it ignores mtp_loss_topk.
+    if mcfg.mtp_loss_topk is not None and cfg.trainer.fused_lm_head_logprob:
+        logger.warning(
+            "trainer.policy.megatron_config.mtp_loss_topk is ignored with trainer.fused_lm_head_logprob=true: the "
+            "fused-LM-head distribution draft loss is exact."
         )
 
     # SKYRL_DISABLE_SPEC=1: train the MTP heads, but keep the vLLM rollout plain autoregressive.

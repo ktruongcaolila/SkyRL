@@ -10,9 +10,10 @@ stages (VPP=2: the MTP block is in the last chunk of the last rank). Both MTP ou
 Triton fused LM head), each with and without logprob chunking. The batch runs as one microbatch, and split as the
 policy worker splits it with ``micro_train_batch_size_per_gpu=1``: one sample per microbatch, then the all-masked
 padding microbatches token-based batching appends to even out DP ranks. All of it on TE's fused attention backend
-and, as SkyRL runs ``flash_attn=True`` (``NVTE_FUSED_ATTN=0``), on FlashAttention. The distribution draft loss, which
-runs only without PP and CP, must give the same metric and MTP gradient however the batch is split. A step whose MTP
-capture records nothing must raise rather than train without the draft loss.
+and, as SkyRL runs ``flash_attn=True`` (``NVTE_FUSED_ATTN=0``), on FlashAttention. The distribution draft loss must
+reproduce its own TP = PP = CP = 1 step at every layout, on both MTP output paths and however the batch is split, and so
+must its top-k form with k the whole vocab. A step whose MTP capture records nothing must raise rather than train
+without the draft loss.
 
 The reference is ``process_mtp_loss`` at TP = PP = CP = 1 on the same weights and the whole batch
 (``compare_hard_label_vs_native``, which also checks SkyRL against it there), not at the same layout: under CP it
@@ -82,6 +83,7 @@ from tests.backends.skyrl_train.gpu.gpu_ci.megatron.test_mtp_hard_label_loss_vs_
     HEADS,
     NUM_ACTIONS,
     SEQ,
+    VOCAB,
     _build_tiny_mtp_gpt,
     _make_rl_batch,
     _param_group,
@@ -104,8 +106,12 @@ SPLITS = {"one_microbatch": ([[0, 1, 2, 3]], 0), "per_sample": ([[0], [1], [2], 
 CASES = [(layout, split) for layout in PARALLEL_LAYOUTS for split in SPLITS if layout[3] == 1 or split == "per_sample"]
 LAYOUTS = list(dict.fromkeys(layout for layout, _ in CASES))
 ATTENTION_BACKENDS = (AttnBackend.fused, AttnBackend.flash)
-# The distribution draft loss runs only without PP / CP and on materialized logits.
-DISTRIBUTION_LAYOUT = (2, 1, 1, 1)
+# The distribution draft loss's runs, as (MTP output path, mtp_loss_topk): the exact loss on both paths, and its top-k
+# form on materialized logits (the fused LM head ignores mtp_loss_topk) with k the whole vocab, so it must equal the
+# exact loss. Under CP the top-k form rolls the full teacher across the ranks before its top-k, not the top-k after it.
+# fused_triton_block_sparse is the fused LM head's triton_block_sparse backend, which scores only the draft mask's rows
+# (the padding microbatches have none, the packed segments' tails and padding drop out).
+DISTRIBUTION_RUNS = (("logits", None), ("fused_triton", None), ("fused_triton_block_sparse", None), ("logits", VOCAB))
 
 _te_core_attention = TEDotProductAttention.forward
 
@@ -143,14 +149,30 @@ def _load_chunks(chunks: list, ckpt_dir: str):
         model.load_state_dict(state[f"model{i}"])
 
 
-def _trainer_cfg(head: str, chunk: int, loss_type: MTPLossType = MTPLossType.HARD_LABEL):
+def _mtp_params(chunks: list, ckpt_dir: str) -> dict:
+    """Load ``ckpt_dir`` into ``chunks`` and return copies of their MTP parameters."""
+    _load_chunks(chunks, ckpt_dir)
+    return {
+        (i, n): p.detach().clone()
+        for i, model in enumerate(chunks)
+        for n, p in model.named_parameters()
+        if _param_group(n) == "mtp"
+    }
+
+
+def _distribution_case(split: str, head: str, topk) -> str:
+    return f"distribution/{split}/{head}" + (f"/topk{topk}" if topk else "")
+
+
+def _trainer_cfg(head: str, chunk: int, loss_type: MTPLossType = MTPLossType.HARD_LABEL, topk=None):
     """The draft loss on the packed layout, configured as the policy worker gets it."""
     cfg = SkyRLTrainConfig()
     cfg.trainer.strategy = "megatron"
     cfg.trainer.remove_microbatch_padding = True
-    cfg.trainer.fused_lm_head_logprob = head == "fused_triton"
-    cfg.trainer.fused_lm_head_logprob_backend = "triton"
+    cfg.trainer.fused_lm_head_logprob = head.startswith("fused_triton")
+    cfg.trainer.fused_lm_head_logprob_backend = "triton_block_sparse" if head.endswith("block_sparse") else "triton"
     cfg.trainer.policy.megatron_config.mtp_loss_chunk_size = chunk
+    cfg.trainer.policy.megatron_config.mtp_loss_topk = topk
     cfg.trainer.algorithm.use_kl_loss = False
     # The wrapper gets the "regular" PPO loss below, which checks the config names it (the default is "dppo").
     cfg.trainer.algorithm.policy_loss_type = "regular"
@@ -214,13 +236,28 @@ def _micro_batches(batch, split: str) -> list:
 
 
 def _train_step(
-    ddps, chunks, split, head, chunk, batch, ref_loss, ref_grads, native=None, loss_type=MTPLossType.HARD_LABEL
+    ddps,
+    chunks,
+    split,
+    head,
+    chunk,
+    batch,
+    ref_loss,
+    ref_grads,
+    native=None,
+    loss_type=MTPLossType.HARD_LABEL,
+    topk=None,
+    scale_grads=None,
 ):
     """One ``forward_backward_mini_batch`` and the grad sync ``optim_step`` runs, compared with the reference.
 
+    The gradient error is also measured on the scale of ``scale_grads`` (by default ``ref_grads``): over this rank's
+    MTP shard ``||g - ref|| / ||scale||``, and per parameter ``max|g - ref| / max|scale|``, the form of
+    ``mtp_grad_max_rel_diff``.
     Returns the comparison and this step's MTP gradient (``d(loss)/d(theta)``, the loss weight divided out).
     """
-    trainer_cfg = _trainer_cfg(head, chunk, loss_type)
+    scale_grads = ref_grads if scale_grads is None else scale_grads
+    trainer_cfg = _trainer_cfg(head, chunk, loss_type, topk)
     micros = _micro_batches(batch, split)
     wrapper = wrapper_mod.MegatronModelWrapper(trainer_cfg, ddps, policy_loss_fn=PolicyLossRegistry.get("regular"))
     aligned, orig_align = [], draft_loss.mtp_action_aligned
@@ -240,6 +277,7 @@ def _train_step(
     weight = trainer_cfg.policy.megatron_config.mtp_loss_weight
     sq = defaultdict(float, dict.fromkeys(("mtp", "trunk", "embedding", "output_layer"), 0.0))
     max_rel, worst, sq_diff, sq_ref, mtp_grads = 0.0, None, 0.0, 0.0, {}
+    max_vs_scale, sq_scale = 0.0, 0.0
     for i, model in enumerate(chunks):
         for n, p in model.named_parameters():
             sq[_param_group(n)] += float(p.main_grad.double().pow(2).sum())
@@ -253,24 +291,30 @@ def _train_step(
                     max_rel, worst = rel, n
                 sq_diff += float(diff.double().pow(2).sum())
                 sq_ref += float(ref_g.double().pow(2).sum())
+                scale_g = scale_grads[(i, n)]
+                max_vs_scale = max(max_vs_scale, diff.abs().max().item() / max(scale_g.abs().max().item(), 1e-30))
+                sq_scale += float(scale_g.double().pow(2).sum())
     mtp_grads = {k: g.clone() for k, g in mtp_grads.items()}
     for ddp in ddps:
         ddp.zero_grad_buffer()
     # The worker's reduction: over its real microbatches, then over the DP group.
-    status = reduce_metrics(
-        {"mtp_loss": [m["mtp_loss"] for m, mb in zip(metrics, micros) if not mb.is_padding_batch]},
-        sum_loss_metrics=True,
-    )
+    real = [m for m, mb in zip(metrics, micros) if not mb.is_padding_batch]
+    keys = [k for k in ("mtp_loss", "mtp_kl_loss") if k in real[0]]
+    status = reduce_metrics({k: [m[k] for m in real] for k in keys}, sum_loss_metrics=True)
     dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
     strategy = MegatronStrategy(trainer_cfg.policy.megatron_config)
-    loss = all_reduce_metrics(status, strategy, group=dp_group, sum_loss_metrics=True)["mtp_loss"]
+    reduced = all_reduce_metrics(status, strategy, group=dp_group, sum_loss_metrics=True)
+    loss = reduced["mtp_loss"]
     r = dict(
         loss=loss,
+        kl=reduced.get("mtp_kl_loss"),
         loss_abs_diff=abs(loss - ref_loss),
         norms={k: v**0.5 for k, v in sq.items()},
         mtp_grad_max_rel_diff=max_rel,
         mtp_grad_max_rel_diff_param=worst,
         mtp_grad_rel_l2_diff=(sq_diff / sq_ref) ** 0.5 if ref_grads else None,
+        mtp_grad_max_diff_vs_scale=max_vs_scale,
+        mtp_grad_l2_diff_vs_scale=(sq_diff / sq_scale) ** 0.5 if ref_grads else None,
     )
     if native is not None and aligned:  # the last stage: each microbatch's scores, against Megatron's for its rows
         assert len(aligned) == len(micros), (len(aligned), len(micros))
@@ -291,10 +335,10 @@ def compare_training_step_vs_native(ckpt_dir: str, attention_backend, cases=CASE
     """
     device = torch.device("cuda")
     batch = _make_rl_batch(device)
-    weights_dir, grads_dir = os.path.join(ckpt_dir, "weights"), os.path.join(ckpt_dir, "grads")
+    weights_dir, grads_dir, dist_grads_dir = (os.path.join(ckpt_dir, d) for d in ("weights", "grads", "dist_grads"))
     if torch.distributed.get_rank() == 0:
-        os.makedirs(weights_dir)
-        os.makedirs(grads_dir)
+        for d in (weights_dir, grads_dir, dist_grads_dir):
+            os.makedirs(d)
     torch.distributed.barrier()
 
     # The reference: process_mtp_loss on the whole model, every rank a DP replica.
@@ -317,16 +361,23 @@ def compare_training_step_vs_native(ckpt_dir: str, attention_backend, cases=CASE
     del model
 
     disable_native_mtp_loss()  # as the policy worker does before its first forward
+    # The distribution draft loss's reference is its own TP = PP = CP = 1 step (materialized logits, whole batch).
+    (model,) = _build_chunks(device, attention_backend, vpp=1)
+    _load_chunks([model], weights_dir)
+    ddps = [DistributedDataParallel(model.config, DistributedDataParallelConfig(), model)]
+    dist_step = functools.partial(_train_step, loss_type=MTPLossType.DISTRIBUTION)
+    dist_ref, dist_grads = dist_step(ddps, [model], "one_microbatch", "logits", CHUNKS[0], batch, 0.0, {})
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            p.copy_(dist_grads.get((0, n), torch.zeros_like(p)))
+    dist_checkpointing.save(model.sharded_state_dict(), dist_grads_dir)
+    out["distribution_reference"] = dist_ref
+    del ddps, model
+
     for layout in dict.fromkeys(layout for layout, _ in cases):
         _init_layout(*layout)
         chunks = _build_chunks(device, attention_backend, vpp=layout[3])
-        _load_chunks(chunks, grads_dir)
-        ref_grads = {
-            (i, n): p.detach().clone()
-            for i, model in enumerate(chunks)
-            for n, p in model.named_parameters()
-            if _param_group(n) == "mtp"
-        }
+        ref_grads, dist_ref_grads = _mtp_params(chunks, grads_dir), _mtp_params(chunks, dist_grads_dir)
         _load_chunks(chunks, weights_dir)
         # Without the distributed optimizer every rank keeps its parameters' whole reduced gradient. Chunks after the
         # first get no bucketing, as megatron-core wraps them.
@@ -344,22 +395,29 @@ def compare_training_step_vs_native(ckpt_dir: str, attention_backend, cases=CASE
                 for head in HEADS
                 for chunk in CHUNKS
             }
+            results |= {
+                _distribution_case(split, head, topk): dist_step(
+                    ddps,
+                    chunks,
+                    split,
+                    head,
+                    CHUNKS[0],
+                    batch,
+                    dist_ref["loss"],
+                    dist_ref_grads,
+                    topk=topk,
+                    scale_grads=ref_grads,
+                )[0]
+                for case_layout, split in cases
+                if case_layout == layout
+                for head, topk in DISTRIBUTION_RUNS
+            }
         except Exception as e:
             e.add_note(f"at (TP, PP, CP, VPP) = {layout}, rank {torch.distributed.get_rank()}")
             raise
         out[layout] = dict(owns_mtp=bool(ref_grads), cases=results)
         del ddps, chunks
 
-    # The distribution draft loss: every split must reproduce the whole batch's metric and MTP gradient.
-    _init_layout(*DISTRIBUTION_LAYOUT)
-    chunks = _build_chunks(device, attention_backend, vpp=1)
-    _load_chunks(chunks, weights_dir)
-    (model,) = chunks
-    ddps = [DistributedDataParallel(model.config, DistributedDataParallelConfig(), model)]
-    step = functools.partial(_train_step, ddps, [model], head="logits", chunk=CHUNKS[0], batch=batch)
-    whole, whole_grads = step("one_microbatch", ref_loss=0.0, ref_grads={}, loss_type=MTPLossType.DISTRIBUTION)
-    split, _ = step("per_sample", ref_loss=whole["loss"], ref_grads=whole_grads, loss_type=MTPLossType.DISTRIBUTION)
-    out["distribution"] = dict(owns_mtp=bool(whole_grads), whole=whole, per_sample=split)
     return out
 
 
@@ -401,10 +459,18 @@ def training_step(request, module_scoped_ray_init_fixture):
                 print(f"\n===== {backend.name} TP/PP/CP/VPP={layout} rank {rank} (owns the MTP layer) =====")
                 for case, r in res[layout]["cases"].items():
                     print(f"{case}: {r}")
-    for rank, res in enumerate(results):
-        print(f"\n===== {backend.name} distribution loss, {_layout_id(DISTRIBUTION_LAYOUT)} rank {rank} =====")
-        print(res["distribution"])
+    print(f"\n===== {backend.name} distribution reference (TP=PP=CP=1): {results[0]['distribution_reference']}")
     return results
+
+
+def _hard_label_tolerances(layout) -> tuple[float, float, float]:
+    """The hard-label step's (loss, per-token CE, MTP gradient) tolerances at ``layout``.
+
+    Without CP the forward is bitwise the reference's; the fp16 attention backward moves the worst MTP gradient entry by
+    up to ~1.8e-4. CP splits that attention across ranks: per-token CE moves by up to ~7.5e-4, the loss by ~4.5e-5 and
+    the worst gradient entry by ~1.1e-3.
+    """
+    return (2e-4, 3e-3, 5e-3) if layout[2] > 1 else (1e-5, 1e-5, 1e-3)
 
 
 @pytest.mark.megatron
@@ -416,10 +482,7 @@ def test_mtp_hard_label_training_step_matches_process_mtp_loss(training_step, la
     runs = [(rank, res[layout]) for rank, res in enumerate(training_step)]
     # The MTP layer lives on the last stage, one TP x CP x DP group: 8 / PP ranks.
     assert sum(run["owns_mtp"] for _, run in runs) == WORLD_SIZE // layout[1]
-    # Without CP the forward is bitwise the reference's; the fp16 attention backward moves the worst MTP gradient
-    # entry by up to ~1.8e-4. CP splits that attention across ranks: per-token CE moves by up to ~7.5e-4, the loss
-    # by ~4.5e-5 and the worst gradient entry by ~1.1e-3.
-    loss_tol, ce_tol, grad_tol = (2e-4, 3e-3, 5e-3) if layout[2] > 1 else (1e-5, 1e-5, 1e-3)
+    loss_tol, ce_tol, grad_tol = _hard_label_tolerances(layout)
     for rank, run in runs:
         r = run["cases"][f"{split}/{head}/chunk{chunk}"]
         # The mtp_loss metric every stage reports (broadcast from the last stage), reduced as the worker does.
@@ -445,18 +508,29 @@ def test_mtp_hard_label_training_step_gradient_reaches_only_the_head(training_st
 
 
 @pytest.mark.megatron
-def test_mtp_distribution_training_step_is_a_mini_batch_token_mean(training_step):
-    """The distribution draft loss, one sample per microbatch plus padding microbatches, reproduces the whole batch as
-    one microbatch: its mtp_loss metric (reduced as the worker does) and its MTP gradient."""
+@pytest.mark.parametrize("layout,split", CASES, ids=lambda x: _layout_id(x) if isinstance(x, tuple) else x)
+@pytest.mark.parametrize(
+    "head,topk", DISTRIBUTION_RUNS, ids=[head + (f"-topk{topk}" if topk else "") for head, topk in DISTRIBUTION_RUNS]
+)
+def test_mtp_distribution_training_step_matches_its_tp1_step(training_step, layout, split, head, topk):
+    """The distribution draft loss reproduces its TP = PP = CP = 1 whole-batch step: the mtp_loss metric, its KL part
+    (reduced as the worker does; the top-k form logs none) and each rank's MTP gradient shard.
+
+    The soft target's gradient (q - p) is about 10x smaller than the hard label's (q - onehot), so its error is
+    measured on the hard-label reference gradient's scale, where CP's fp16 attention noise is the same for both losses.
+    """
+    ref = training_step[0]["distribution_reference"]
+    assert 0.0 < ref["kl"] < ref["loss"], ref
+    _, _, grad_tol = _hard_label_tolerances(layout)
     for rank, res in enumerate(training_step):
-        run = res["distribution"]
-        assert run["owns_mtp"], (rank, run)
-        assert run["per_sample"]["loss_abs_diff"] < 1e-5, (rank, run)
-        assert run["per_sample"]["mtp_grad_max_rel_diff"] < 1e-3, (rank, run)
-        for case in ("whole", "per_sample"):
-            assert run[case]["norms"]["mtp"] > 0, (rank, case, run)
-            for group in ("trunk", "embedding", "output_layer"):
-                assert run[case]["norms"][group] == 0.0, (rank, case, group, run)
+        r = res[layout]["cases"][_distribution_case(split, head, topk)]
+        # The loss matches to ~1e-6 at every layout, CP included.
+        assert r["loss_abs_diff"] < 1e-5, (rank, r)
+        assert r["kl"] is None if topk else abs(r["kl"] - ref["kl"]) < 1e-5, (rank, r)
+        if res[layout]["owns_mtp"]:
+            assert r["norms"]["mtp"] > 0, (rank, r)
+            assert r["mtp_grad_l2_diff_vs_scale"] < grad_tol, (rank, r)
+            assert r["mtp_grad_max_diff_vs_scale"] < grad_tol, (rank, r)
 
 
 def _missing_heads_rank(world_size: int, rank: int, init_method: str, *, loss_type: MTPLossType):
@@ -486,7 +560,7 @@ def _missing_heads_rank(world_size: int, rank: int, init_method: str, *, loss_ty
     ("loss_type", "missing"),
     [
         (MTPLossType.HARD_LABEL, "no MTP head outputs for the hard-label draft loss"),
-        (MTPLossType.DISTRIBUTION, "no MTP head logits for the distribution draft loss"),
+        (MTPLossType.DISTRIBUTION, "no MTP head outputs for the distribution draft loss"),
     ],
 )
 def test_mtp_training_step_fails_without_the_heads_outputs(module_scoped_ray_init_fixture, loss_type, missing):

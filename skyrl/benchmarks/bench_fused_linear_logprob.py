@@ -416,6 +416,8 @@ def _kernel_args(module, shape: AutotuneLocalShape, buffers):
         logprobs,
         logprobs.stride(0),
         1.0,
+        # teacher_hidden_ptr: read only under SOFT_TARGET, which this sweep leaves off; any valid tensor will do.
+        hidden,
     )
 
 
@@ -447,6 +449,7 @@ def _raw_launch(module, shape: AutotuneLocalShape, buffers, spec):
         USE_TMA=module.SUPPORT_CUDA_TMA,
         HAS_ACTIVE_MASK=False,
         COMPUTE_ENTROPY=True,
+        SOFT_TARGET=False,
         INPUT_PRECISION="tf32",
         num_stages=num_stages,
         num_warps=num_warps,
@@ -464,6 +467,7 @@ def _autotuned_launch(module, shape: AutotuneLocalShape, buffers):
         USE_TMA=module.SUPPORT_CUDA_TMA,
         HAS_ACTIVE_MASK=False,
         COMPUTE_ENTROPY=True,
+        SOFT_TARGET=False,
         INPUT_PRECISION="tf32",
     )
 

@@ -3,6 +3,8 @@
 uv run --isolated --extra dev pytest tests/train/test_mtp_config.py
 """
 
+import re
+
 import pytest
 from loguru import logger
 from omegaconf import OmegaConf
@@ -181,7 +183,8 @@ def test_mtp_loss_type_defaults_to_hard_label_and_propagates():
 
 def test_mtp_loss_type_parses_from_yaml_and_cli():
     # YAML and CLI overrides arrive as plain strings and stay strings, so these fields dump as plain YAML.
-    assert MTPConfig.from_dict_config(OmegaConf.create("loss_type: distribution")).loss_type == MTPLossType.DISTRIBUTION
+    yaml_cfg = OmegaConf.create("enabled: true\nloss_type: distribution")
+    assert MTPConfig.from_dict_config(yaml_cfg).loss_type == MTPLossType.DISTRIBUTION
     cfg = SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.enabled=true", "trainer.mtp.loss_type=distribution"])
     _apply_mtp_config(cfg)
     assert cfg.trainer.policy.megatron_config.mtp_loss_type == MTPLossType.DISTRIBUTION
@@ -191,26 +194,125 @@ def test_mtp_loss_type_parses_from_yaml_and_cli():
         SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.loss_type=hard-label"])
 
 
+def _mtp_config_from(source: str, **fields) -> MTPConfig:
+    """``trainer.mtp`` built from ``fields`` through one config entry point: the dataclass, YAML or CLI overrides."""
+    if source == "dataclass":
+        return MTPConfig(**fields)
+    values = {name: str(value).lower() for name, value in fields.items()}  # as written in YAML or on the CLI
+    if source == "yaml":
+        return MTPConfig.from_dict_config(OmegaConf.create("\n".join(f"{n}: {v}" for n, v in values.items()) or "{}"))
+    return SkyRLTrainConfig.from_cli_overrides([f"trainer.mtp.{n}={v}" for n, v in values.items()]).trainer.mtp
+
+
+_MTP_ENTRY_POINTS = ["dataclass", "yaml", "cli"]
+
+
+@pytest.mark.parametrize("source", _MTP_ENTRY_POINTS)
+@pytest.mark.parametrize("fields", [{"loss_type": "distribution"}, {"enabled": False, "loss_type": "distribution"}])
+def test_mtp_config_rejects_distribution_loss_with_mtp_disabled(source, fields):
+    with pytest.raises(ValueError, match=r"trainer.mtp.loss_type='distribution' needs trainer.mtp.enabled=true"):
+        _mtp_config_from(source, **fields)
+
+
+@pytest.mark.parametrize("source", _MTP_ENTRY_POINTS)
 @pytest.mark.parametrize(
-    ("loss_type", "topk", "raises"),
-    [("hard_label", 256, True), ("hard_label", None, False), ("distribution", 256, False)],
+    ("fields", "loss_type"),
+    [
+        ({}, MTPLossType.HARD_LABEL),  # a config that never mentions MTP
+        ({"enabled": False, "loss_type": "hard_label"}, MTPLossType.HARD_LABEL),
+        ({"enabled": True, "loss_type": "hard_label"}, MTPLossType.HARD_LABEL),
+        ({"enabled": True, "loss_type": "distribution"}, MTPLossType.DISTRIBUTION),
+    ],
 )
-def test_apply_mtp_config_refuses_topk_with_hard_label(loss_type, topk, raises):
-    cfg = SkyRLTrainConfig()
-    cfg.trainer.mtp.enabled = True
-    cfg.trainer.mtp.loss_type = loss_type
-    cfg.trainer.policy.megatron_config.mtp_loss_topk = topk
-    if raises:
-        with pytest.raises(ValueError, match="mtp_loss_topk=256 has no effect"):
-            _apply_mtp_config(cfg)
-    else:
+def test_mtp_config_accepts_loss_type(source, fields, loss_type):
+    assert _mtp_config_from(source, **fields).loss_type == loss_type
+
+
+def _validated_megatron_cfg():
+    cfg = example_dummy_config()
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.critic_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.strategy = "megatron"
+    cfg.generator.inference_engine.weight_sync_backend = "nccl"
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("config", "field"),
+    [
+        ("mtp", "loss_type"),
+        ("policy.megatron_config", "mtp_loss_type"),
+    ],
+)
+def test_validate_cfg_rejects_distribution_loss_set_with_mtp_disabled(config, field):
+    # Assigned after construction, so only validate_cfg sees it: MTPConfig.__post_init__ has run, and MegatronConfig
+    # does not see trainer.mtp.
+    cfg = _validated_megatron_cfg()
+    owner = cfg.trainer
+    for name in config.split("."):
+        owner = getattr(owner, name)
+    setattr(owner, field, "distribution")
+    with pytest.raises(
+        ValueError, match=re.escape(f"trainer.{config}.{field}='distribution' needs trainer.mtp.enabled")
+    ):
+        validate_cfg(cfg)
+
+
+def test_apply_mtp_config_rejects_distribution_megatron_loss_type_from_cli_with_mtp_disabled():
+    cfg = SkyRLTrainConfig.from_cli_overrides(["trainer.policy.megatron_config.mtp_loss_type=distribution"])
+    with pytest.raises(ValueError, match="mtp_loss_type='distribution' needs trainer.mtp.enabled=true"):
         _apply_mtp_config(cfg)
 
 
-def _megatron_mtp_cfg(loss_type, *, cp=1, pp=1, fused_lm_head=False):
+@pytest.mark.parametrize(
+    ("enabled", "loss_type"),
+    [(False, MTPLossType.HARD_LABEL), (True, MTPLossType.HARD_LABEL), (True, MTPLossType.DISTRIBUTION)],
+)
+def test_validate_cfg_accepts_mtp_loss_type(enabled, loss_type):
+    cfg = _validated_megatron_cfg()
+    cfg.trainer.mtp.enabled = enabled
+    cfg.trainer.mtp.loss_type = loss_type
+    validate_cfg(cfg)
+    assert cfg.trainer.policy.megatron_config.mtp_loss_type == loss_type
+
+
+@pytest.mark.parametrize(
+    ("enabled", "loss_type", "topk", "fused", "outcome"),
+    [
+        (True, "hard_label", 256, False, "raises"),
+        (True, "hard_label", 256, True, "raises"),
+        (True, "hard_label", None, False, None),
+        (True, "distribution", 256, False, None),
+        (True, "distribution", 256, True, "warns"),
+        (False, "hard_label", 256, False, "warns"),
+        (False, "hard_label", None, False, None),
+    ],
+)
+def test_apply_mtp_config_topk(enabled, loss_type, topk, fused, outcome):
+    # hard_label refuses a set mtp_loss_topk; the fused distribution loss and MTP off ignore it, with a warning.
+    cfg = SkyRLTrainConfig()
+    cfg.trainer.fused_lm_head_logprob = fused
+    cfg.trainer.mtp.enabled = enabled
+    cfg.trainer.mtp.loss_type = loss_type
+    cfg.trainer.policy.megatron_config.mtp_loss_topk = topk
+    if outcome == "raises":
+        with pytest.raises(ValueError, match="mtp_loss_topk=256 has no effect"):
+            _apply_mtp_config(cfg)
+        return
+    messages = []
+    handler_id = logger.add(messages.append, level="WARNING")
+    try:
+        _apply_mtp_config(cfg)
+    finally:
+        logger.remove(handler_id)
+    assert any("mtp_loss_topk is ignored" in m for m in messages) is (outcome == "warns")
+
+
+def _megatron_mtp_cfg(loss_type, *, cp=1, pp=1, fused_lm_head=False, backend="triton"):
     cfg = SkyRLTrainConfig()
     cfg.trainer.strategy = "megatron"
     cfg.trainer.fused_lm_head_logprob = fused_lm_head
+    cfg.trainer.fused_lm_head_logprob_backend = backend
     cfg.trainer.mtp.enabled = True
     cfg.trainer.mtp.loss_type = loss_type
     cfg.trainer.policy.megatron_config.context_parallel_size = cp
@@ -227,6 +329,9 @@ def _megatron_mtp_cfg(loss_type, *, cp=1, pp=1, fused_lm_head=False):
         ("hard_label", 1, 1, True),
         ("hard_label", 2, 2, True),
         ("distribution", 1, 1, False),
+        ("distribution", 2, 1, False),
+        ("distribution", 1, 2, False),
+        ("distribution", 2, 2, True),
     ],
 )
 def test_validate_megatron_cfg_accepts_supported_mtp_parallelism(loss_type, cp, pp, fused_lm_head):
@@ -235,17 +340,9 @@ def test_validate_megatron_cfg_accepts_supported_mtp_parallelism(loss_type, cp, 
     validate_megatron_cfg(cfg)
 
 
-@pytest.mark.parametrize(
-    ("cp", "pp", "fused_lm_head", "match"),
-    [
-        (2, 1, False, "context_parallel_size > 1"),
-        (1, 2, False, "pipeline_model_parallel_size > 1"),
-        (1, 1, True, "trainer.fused_lm_head_logprob=true"),
-    ],
-)
-def test_validate_megatron_cfg_refuses_distribution_mtp_with_cp_pp_or_fused_head(cp, pp, fused_lm_head, match):
-    cfg = _megatron_mtp_cfg(MTPLossType.DISTRIBUTION, cp=cp, pp=pp, fused_lm_head=fused_lm_head)
-    with pytest.raises(ValueError, match=f"'distribution' does not support {match}.*loss_type='hard_label'"):
+def test_validate_megatron_cfg_refuses_fused_distribution_mtp_on_the_torch_backend():
+    cfg = _megatron_mtp_cfg(MTPLossType.DISTRIBUTION, fused_lm_head=True, backend="torch")
+    with pytest.raises(ValueError, match="'distribution' with trainer.fused_lm_head_logprob=true needs"):
         validate_megatron_cfg(cfg)
 
 
