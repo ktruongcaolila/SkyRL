@@ -1122,7 +1122,7 @@ def packed_rolled_targets(
     Offset ``o`` of a segment of padded length ``n`` gets the segment's token at ``(o + target_shift) % n``.
     ``1`` gives next-token targets; an MTP head at depth ``d`` (0-based) uses ``d + 2``. Labels past a
     segment's last real token are padding or wrap to its start; the caller masks them (for the MTP heads,
-    mtp_action_aligned drops columns >= seq - target_shift, and loss_mask is 0 on padded actions)."""
+    mtp_draft_mask trains no position whose target lies past its row's or sub-sequence's last real token)."""
     cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
         cu_seqlens_padded, target.shape[0], target.device
     )

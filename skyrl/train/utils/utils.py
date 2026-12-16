@@ -381,6 +381,7 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
     # model's HF config; MegatronWorker fails loud if it resolves to zero while MTP is enabled).
     mcfg.mtp_loss_weight = mtp.loss_weight
     mcfg.mtp_loss_type = mtp.loss_type
+    mcfg.mtp_train_on_generations_only = mtp.train_on_generations_only
     # The hard-label loss has no teacher distribution for mtp_loss_topk to truncate.
     if mtp.loss_type == MTPLossType.HARD_LABEL and mcfg.mtp_loss_topk is not None:
         raise ValueError(

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import torch
 
 from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
+from skyrl.backends.skyrl_train.mtp.draft_loss import generated_token_mask
 
 ActiveSpans = tuple[tuple[int, int], ...]
 
@@ -87,11 +88,8 @@ def build_active_mask(loss_mask: torch.Tensor, num_actions: int, sequence_length
         raise ValueError(f"Expected loss_mask shape [batch, {num_actions}], got {tuple(loss_mask.shape)}")
     if num_actions > sequence_length - 1:
         raise ValueError(f"num_actions={num_actions} exceeds the {sequence_length - 1} prediction rows")
-
-    active_mask = torch.zeros((loss_mask.shape[0], sequence_length - 1), dtype=torch.bool, device=loss_mask.device)
-    if num_actions > 0:
-        active_mask[:, -num_actions:] = loss_mask > 0
-    return active_mask
+    # Prediction row t predicts token t + 1.
+    return generated_token_mask(loss_mask, num_actions, sequence_length)[:, 1:]
 
 
 def build_unpacked_active_metadata(
