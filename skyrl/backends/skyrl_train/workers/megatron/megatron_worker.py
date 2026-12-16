@@ -1260,6 +1260,8 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 optimizer=self.optimizer,
                 config=self.cfg.policy.optimizer_config,
                 num_training_steps=num_training_steps,
+                mtp_max_lr=mtp_lr,
+                mtp_lr_warmup_steps=self.cfg.mtp.lr_warmup_steps if mtp_lr is not None else 0,
             )
 
             if getattr(self.provider, "mtp_num_layers", None):

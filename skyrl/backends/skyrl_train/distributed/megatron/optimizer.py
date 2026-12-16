@@ -99,6 +99,36 @@ def mtp_heads_lr(optimizer, mtp_lr: Optional[float]) -> float:
     return heads[0]
 
 
+class MTPHeadWarmupParamScheduler(OptimizerParamScheduler):
+    """Megatron's scheduler, plus a linear lr warmup of the MTP heads' own param groups: over their first
+    ``mtp_lr_warmup_steps`` steps (``trainer.mtp.lr_warmup_steps``), step ``n`` sets the heads' lr to
+    ``mtp_max_lr * n / mtp_lr_warmup_steps`` (``trainer.mtp.lr``); after it, they follow the policy's schedule.
+    Resumes continue the warmup from ``num_steps``."""
+
+    def __init__(self, optimizer, *args, mtp_max_lr: Optional[float] = None, mtp_lr_warmup_steps: int = 0, **kwargs):
+        # Set before the base __init__ calls step(0). Positions: a checkpoint load replaces the group dicts.
+        self.mtp_max_lr = mtp_max_lr
+        self.mtp_lr_warmup_steps = mtp_lr_warmup_steps
+        self.mtp_groups = [i for i, g in enumerate(optimizer.param_groups) if g.get("skyrl_mtp_heads")]
+        if mtp_lr_warmup_steps:
+            assert mtp_max_lr is not None and self.mtp_groups, "trainer.mtp.lr_warmup_steps needs trainer.mtp.lr"
+        super().__init__(optimizer, *args, **kwargs)
+
+    def step(self, increment: int) -> None:
+        super().step(increment)
+        if self.num_steps < self.mtp_lr_warmup_steps:
+            # Set from the target max lr, not by scaling the lr the base scheduler just set: the result does not
+            # depend on that lr (the policy's own warmup or decay), and a repeated step cannot compound it.
+            lr = self.mtp_max_lr * self.num_steps / self.mtp_lr_warmup_steps
+            for i in self.mtp_groups:
+                group = self.optimizer.param_groups[i]
+                # As the base step: a tensor lr is filled in place (optimizers may hold a reference to it).
+                if isinstance(group.get("lr"), torch.Tensor):
+                    group["lr"].fill_(lr)
+                else:
+                    group["lr"] = lr
+
+
 def get_megatron_optimizer(
     model,
     config: OptimizerConfig,
@@ -139,9 +169,12 @@ def get_megatron_optimizer_param_scheduler(
     optimizer,
     config: Union[SkyRLOptimizerConfig, DictConfig],
     num_training_steps: int = 1e9,  # default to a large number for constant lr/wd
+    mtp_max_lr: Optional[float] = None,
+    mtp_lr_warmup_steps: int = 0,
 ):
     """
-    Get the optimizer parameter scheduler for Megatron.
+    Get the optimizer parameter scheduler for Megatron: ``MTPHeadWarmupParamScheduler`` when the MTP heads warm up
+    (``mtp_lr_warmup_steps > 0``), otherwise Megatron's ``OptimizerParamScheduler``.
     """
     scheduler = getattr(config, "scheduler", "constant_with_warmup")
     lr_decay_style = _megatron_lr_decay_style(scheduler)
@@ -168,8 +201,14 @@ def get_megatron_optimizer_param_scheduler(
             f"training steps the learning rate decays over ({lr_decay_steps})"
         )
 
-    opt_param_scheduler = OptimizerParamScheduler(
+    if mtp_lr_warmup_steps:
+        scheduler_cls = MTPHeadWarmupParamScheduler
+        mtp_kwargs = dict(mtp_max_lr=mtp_max_lr, mtp_lr_warmup_steps=mtp_lr_warmup_steps)
+    else:
+        scheduler_cls, mtp_kwargs = OptimizerParamScheduler, {}
+    opt_param_scheduler = scheduler_cls(
         optimizer,
+        **mtp_kwargs,
         init_lr=getattr(config, "lr_warmup_init", 0.0),
         max_lr=getattr(config, "lr", 1e-6),
         min_lr=getattr(config, "min_lr", 0.0),
