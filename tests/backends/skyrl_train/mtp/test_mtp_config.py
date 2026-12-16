@@ -296,3 +296,16 @@ def test_mtp_lr_validation():
     for enabled in (True, False):
         with pytest.raises(ValueError, match="must be > 0"):
             MTPConfig(enabled=enabled, lr=0.0)
+
+
+def test_mtp_depth_attention_and_depth_loss_gamma():
+    cfg = SkyRLTrainConfig.from_cli_overrides([])
+    assert (cfg.trainer.mtp.depth_attention, cfg.trainer.mtp.depth_loss_gamma) == ("first_depth_kv", None)
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        ["trainer.mtp.depth_attention=unrolled", "trainer.mtp.depth_loss_gamma=2"]
+    )
+    assert (cfg.trainer.mtp.depth_attention, cfg.trainer.mtp.depth_loss_gamma) == ("unrolled", 2.0)
+    with pytest.raises(ValueError, match="trainer.mtp.depth_attention must be one of"):
+        SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.depth_attention=chain"])
+    with pytest.raises(ValueError, match="trainer.mtp.depth_loss_gamma must be > 0"):
+        SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.depth_loss_gamma=0"])

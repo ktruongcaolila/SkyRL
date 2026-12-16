@@ -48,6 +48,7 @@ from skyrl.backends.skyrl_train.mtp.hidden_capture import (  # noqa: E402
     MTPHiddenCapture,
     maybe_capture_mtp_hidden,
     native_mtp_disabled,
+    validate_depth_attention,
 )
 
 
@@ -360,3 +361,119 @@ def test_mtp_block_runs_only_when_captured(enabled):
         assert model.mtp_process is enabled
         assert (capture is not None) is enabled
     assert model.mtp_process is True
+
+
+class _FakeMTPLayer(nn.Module):
+    """megatron-core's MTP layer surface: rolls the ids once and returns the chain it takes back at the next depth."""
+
+    def __init__(self, hidden):
+        super().__init__()
+        self.w = nn.Parameter(torch.ones(hidden))
+
+    def forward(self, *, hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask, embedding):
+        input_ids = torch.roll(input_ids, -1, dims=-1)
+        return hidden_states * self.w + embedding(input_ids=input_ids), input_ids, position_ids, None, None
+
+
+class _FakeSingleLayerBlock(_FakeMTPBlock):
+    def __init__(self, hidden):
+        super().__init__(hidden)
+        self.layers = nn.ModuleList([_FakeMTPLayer(hidden)])
+
+    def forward(self, hidden_states, input_ids, embedding):
+        chain = dict(hidden_states=hidden_states, input_ids=input_ids, position_ids=None, padding_mask=None)
+        return torch.cat([hidden_states, self.layers[0](**chain, mtp_input_mask=None, embedding=embedding)[0]])
+
+
+def test_unrolled_depths_take_their_previous_output_and_the_next_token():
+    """Depth ``j`` reruns the layer on depth ``j - 1``'s output and the embedding of ``seq[t + j]``; the deeper
+    losses reach the layer through that chain, never the trunk."""
+    model = _FakeGPT()
+    model.mtp = _FakeSingleLayerBlock(hidden=4)
+    table, ids = torch.randn(10, 4), torch.randint(10, (2, 6))
+    trunk = torch.randn(6, 2, 4, requires_grad=True)
+    capture = MTPHiddenCapture(model, train_depths=3, depth_attention="unrolled")
+    with capture.capture():
+        model.mtp(hidden_states=trunk, input_ids=ids, embedding=lambda input_ids: table[input_ids].transpose(0, 1))
+    depths = capture.compute_student_hidden_states()
+    expected = trunk.detach()
+    for depth, out in enumerate(depths):
+        expected = expected + table[torch.roll(ids, -(depth + 1), dims=-1)].transpose(0, 1)
+        torch.testing.assert_close(out, expected)
+    depths[-1].sum().backward()
+    assert trunk.grad is None
+    # d(sum depth 3)/dw at w = 1: depth 3 = w * (w * (w * trunk + e1) + e2) + e3.
+    torch.testing.assert_close(model.mtp.layers[0].w.grad, (depths[1] + depths[0] + trunk).detach().sum((0, 1)))
+
+
+class _FakeRouter(nn.Module):
+    """megatron-core's expert-bias counting: one count per routed forward whenever grad is enabled."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("local_tokens_per_expert", torch.zeros(1))
+
+    def forward(self):
+        if torch.is_grad_enabled():
+            self.local_tokens_per_expert += 1
+
+
+class _FakeMoEMTPLayer(_FakeMTPLayer):
+    def __init__(self, hidden):
+        super().__init__(hidden)
+        self.router = _FakeRouter()
+
+    def forward(self, **kwargs):
+        self.router()
+        return super().forward(**kwargs)
+
+
+def test_unrolled_depth_recompute_counts_routed_tokens_once():
+    """Each depth counts its routed tokens once for the expert bias, as without recompute: depth 1 in the forward,
+    depths 2..k in their backward recompute (their reentrant-checkpointed forward runs without grad)."""
+    model = _FakeGPT()
+    model.mtp = _FakeSingleLayerBlock(hidden=4)
+    model.mtp.layers[0] = _FakeMoEMTPLayer(hidden=4)
+    table, ids = torch.randn(10, 4), torch.randint(10, (2, 6))
+    capture = MTPHiddenCapture(model, train_depths=3, depth_attention="unrolled")
+    with capture.capture():
+        model.mtp(
+            hidden_states=torch.randn(6, 2, 4),
+            input_ids=ids,
+            embedding=lambda input_ids: table[input_ids].transpose(0, 1),
+        )
+    router = model.mtp.layers[0].router
+    router.local_tokens_per_expert.zero_()  # count only the replay
+    depths = capture.compute_student_hidden_states()
+    assert router.local_tokens_per_expert.item() == 1
+    sum(depth.sum() for depth in depths).backward()
+    assert router.local_tokens_per_expert.item() == 3
+    assert model.mtp.layers[0].training  # the recompute restored the layer's mode
+
+
+def test_capture_rejects_an_unknown_depth_attention():
+    with pytest.raises(ValueError, match="depth_attention"):
+        MTPHiddenCapture(_FakeGPT(), train_depths=2, depth_attention="chain")
+
+
+@pytest.mark.parametrize(
+    ("config", "train_depths", "depth_attention", "raises"),
+    [
+        ({"index_share_for_mtp_iteration": True}, 4, "first_depth_kv", False),
+        # A VL checkpoint keeps it on its text config.
+        ({"text_config": types.SimpleNamespace(index_share_for_mtp_iteration=True)}, 4, "first_depth_kv", False),
+        ({}, 4, "first_depth_kv", True),
+        ({"index_share_for_mtp_iteration": False}, 2, "first_depth_kv", True),
+        ({}, 4, "unrolled", False),
+        ({}, 1, "first_depth_kv", False),  # depth 1 alone is the same either way
+    ],
+)
+def test_first_depth_kv_needs_a_checkpoint_that_shares_the_draft_steps_topk(
+    config, train_depths, depth_attention, raises
+):
+    hf_config = types.SimpleNamespace(**config)
+    if raises:
+        with pytest.raises(ValueError, match="index_share_for_mtp_iteration"):
+            validate_depth_attention(hf_config, train_depths, depth_attention)
+    else:
+        validate_depth_attention(hf_config, train_depths, depth_attention)

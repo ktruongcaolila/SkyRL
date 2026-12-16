@@ -135,7 +135,22 @@ def mtp_draft_token_counts(
     return counts.float()
 
 
-def mtp_hard_label_draft_loss(
+def combine_depth_losses(per_depth: torch.Tensor, gamma: Optional[float] = None) -> torch.Tensor:
+    """The draft loss from its ``[num_depths]`` per-depth losses: their mean, or with ``gamma``
+    (``trainer.mtp.depth_loss_gamma``) their sum weighted by ``exp(-(j - 1) / gamma)`` for depth ``j``, the weights
+    normalized to sum to 1."""
+    if gamma is None:
+        return per_depth.mean()
+    weights = torch.exp(-torch.arange(per_depth.numel(), dtype=torch.float32, device=per_depth.device) / gamma)
+    return (per_depth * (weights / weights.sum()).to(per_depth.dtype)).sum()
+
+
+def mtp_hard_label_draft_loss(*args, depth_loss_gamma: Optional[float] = None, **kwargs) -> torch.Tensor:
+    """``mtp_hard_label_depth_losses`` combined over the depths (``combine_depth_losses``)."""
+    return combine_depth_losses(mtp_hard_label_depth_losses(*args, **kwargs), depth_loss_gamma)
+
+
+def mtp_hard_label_depth_losses(
     student_outputs: List[torch.Tensor],
     *,
     fused: bool,
@@ -157,8 +172,8 @@ def mtp_hard_label_draft_loss(
 ) -> torch.Tensor:
     """For each MTP depth ``d``, the sum over generated tokens of ``-log q_d(seq[t + 2 + d])`` divided by
     ``token_counts[d]`` (the mini-batch's valid tokens; see ``mtp_draft_token_counts``): this microbatch's
-    share of the mini-batch token mean. Averaged over depths. ``student_outputs`` holds each depth's hidden states
-    when ``fused`` (scored with ``lm_head_weight`` through the fused LM-head op), else its logits.
+    share of the mini-batch token mean, one per depth (``[num_depths]``). ``student_outputs`` holds each depth's hidden
+    states when ``fused`` (scored with ``lm_head_weight`` through the fused LM-head op), else its logits.
 
     The token ids are the microbatch's loss inputs (``LossInputs``): packed, ``packed_sequences`` is the full
     ``[1, T]`` packed stream before CP sharding, whose segments start at ``cu_seqlens_padded``; unpacked
@@ -226,4 +241,4 @@ def mtp_hard_label_draft_loss(
             token_lp = unpacked_fn(*inputs, rolled, tp_group=tp_grp, cp_group=None, **kwargs)
         lp, valid = mtp_action_aligned(token_lp, num_actions, shift, loss_mask, attention_mask)
         per_depth.append(-(lp * valid).sum() / token_counts[depth].clamp(min=1.0))
-    return torch.stack(per_depth).mean()
+    return torch.stack(per_depth)

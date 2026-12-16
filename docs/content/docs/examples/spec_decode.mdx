@@ -44,7 +44,7 @@ trainer.mtp.loss_weight=0.2
 
 This requires an **MTP-capable checkpoint** — most recent models ship one. Training always trains the checkpoint's own heads. If the model resolves to zero heads, the run fails during model init rather than silently training without a drafter.
 
-`num_speculative_tokens` is the vLLM **draft depth**, independent of the trained head count. Single-head checkpoints reuse the one head autoregressively at depths > 1 — more speedup, but acceptance decays with depth, since the head only trains at depth 1. Start at `k=3` and tune with the [per-depth metrics](#monitoring-acceptance).
+`num_speculative_tokens` is the vLLM **draft depth**, independent of the trained head count. Single-head checkpoints reuse the one head autoregressively at depths > 1 — more speedup, but acceptance decays with depth, since by default the head only trains at depth 1. `trainer.mtp.train_depths=k` also trains depths 2..k by unrolling the head as vLLM drafts with it: depth `j` takes the head's own depth `j-1` output and the real token `j` positions on, with the gradient flowing back through that chain. For a GLM-5.x (DSA) head its attention is what vLLM's draft step `j` computes: the depth's query, at RoPE position `t + j - 1`, attends to depth 1's keys through depth 1's sparse top-k (vLLM reuses step 1's top-k and never reads the draft steps' own cache entries). Start at `k=3` and tune with the [per-depth metrics](#monitoring-acceptance).
 
 <Callout type="warn">
 The draft loss is `megatron` backend only. `trainer.mtp.enabled=true` under `trainer.strategy=fsdp` will not build any heads.
@@ -62,6 +62,9 @@ The high-level knob:
 |---|---|---|
 | `trainer.mtp.enabled` | `false` | Train MTP heads and use them for speculative decoding. |
 | `trainer.mtp.num_speculative_tokens` | `1` | vLLM draft depth per step. |
+| `trainer.mtp.train_depths` | `1` | Draft depths the loss trains (averaged, or see `depth_loss_gamma`); `k > 1` unrolls a single-MTP-layer checkpoint's head `k` times. |
+| `trainer.mtp.depth_attention` | `first_depth_kv` | What the unrolled depths' attention reads. `first_depth_kv`: depth 1's keys through depth 1's DSA top-k, as vLLM's draft steps with a checkpoint that sets `index_share_for_mtp_iteration` (GLM-5.x; other checkpoints are rejected). `unrolled`: each depth's own keys and top-k, megatron-core's repeated-layer chain. |
+| `trainer.mtp.depth_loss_gamma` | `null` | Weight depth `j`'s loss by `exp(-(j-1)/gamma)`, normalized to sum to 1; `null` averages the depths. A deeper draft token only counts when the shallower ones are accepted, so its acceptance matters less. |
 | `trainer.mtp.loss_weight` | `0.1` | Weight `w` of the draft loss in `policy_loss + w * draft_loss`. The draft loss is a token mean over the whole mini-batch (every microbatch and DP rank), so each token weighs the same however the mini-batch is split. |
 | `trainer.mtp.loss_type` | `hard_label` | Draft loss. `distribution` distills the policy's full next-token distribution, so it needs CP=1, PP=1 and `trainer.fused_lm_head_logprob=false`. `hard_label` is cross-entropy on the generated tokens and also runs with CP, PP and the fused LM head. |
 | `trainer.mtp.lr` | `null` | Peak learning rate of the MTP heads, in their own optimizer param group on the policy's schedule. `null` uses the policy's `optimizer_config.lr`. A pretrained head barely moves at an RL lr such as `1e-6`, so a head that should track the policy usually needs a larger one. |
@@ -122,7 +125,7 @@ Acceptance determines your speedup. It is logged under `vllm/train/`:
 - `draft_acceptance_rate_pos_{1..k}` — per-depth breakdown.
 - `draft_num_draft_tokens`, `draft_num_accepted_tokens` — raw counts.
 
-The draft loss is logged as `mtp_loss` on the training side.
+The draft loss is logged as `mtp_loss` on the training side, and per depth `j` as `mtp_d{j}_loss`.
 
 Watch the per-depth breakdown when tuning `k`: acceptance decays with depth, so a low `draft_acceptance_rate_pos_k` means `k` is too deep for your model.
 

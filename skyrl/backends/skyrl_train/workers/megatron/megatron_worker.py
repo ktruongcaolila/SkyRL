@@ -605,6 +605,15 @@ class MegatronWorker:
                 "policy.megatron_config.mtp_num_layers to force-build fresh heads."
             )
         if getattr(provider, "mtp_num_layers", None):
+            if self.cfg.mtp.enabled:
+                from skyrl.backends.skyrl_train.mtp.hidden_capture import (
+                    validate_depth_attention,
+                    validate_train_depths,
+                )
+
+                # Reject a train_depths the head count can't unroll now, not at the first training step.
+                validate_train_depths(provider.mtp_num_layers, self.cfg.mtp.train_depths)
+                validate_depth_attention(hf_config, self.cfg.mtp.train_depths, self.cfg.mtp.depth_attention)
             # Disable Megatron's native in-forward MTP loss (must run before any forward)
             # or it back-props into the policy trunk and collapses entropy. See native_loss_patch.py.
             from skyrl.backends.skyrl_train.mtp.native_loss_patch import (

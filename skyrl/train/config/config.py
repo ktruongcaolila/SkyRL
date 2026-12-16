@@ -589,6 +589,8 @@ class MTPLossType(StrEnum):
 
 
 MTP_LOSS_TYPES = tuple(loss_type.value for loss_type in MTPLossType)
+# ``trainer.mtp.depth_attention``: see ``MTPConfig.depth_attention``.
+MTP_DEPTH_ATTENTION = ("first_depth_kv", "unrolled")
 
 
 @dataclass
@@ -1851,7 +1853,26 @@ class MTPConfig(BaseConfig):
     num_speculative_tokens: int = 1
     """Draft depth vLLM speculates per step, independent of the trained head count. Single-head
     checkpoints (Qwen3.5/Qwen3-Next/DeepSeek-V3) reuse the one head autoregressively at depths > 1;
-    expect acceptance to decay with depth (the head is trained at depth 1)."""
+    expect acceptance to decay with depth (by default the head is trained at depth 1; see train_depths)."""
+    train_depths: int = 1
+    """Draft depths the loss trains (averaged, or weighted by ``depth_loss_gamma``). ``k > 1`` needs a
+    single-MTP-layer checkpoint and unrolls that layer ``k`` times, as vLLM drafts with it: depth ``j`` takes the
+    layer's depth ``j - 1`` output and token ``t + j``; ``depth_attention`` sets what its attention reads."""
+    depth_attention: str = "first_depth_kv"
+    """What the attention of an unrolled depth ``j >= 2`` reads (``train_depths > 1``).
+
+    ``"first_depth_kv"``: what vLLM's MTP proposer computes at draft step ``j`` for a DSA layer whose checkpoint sets
+    ``index_share_for_mtp_iteration`` (GLM-5.x). The draft steps share the layer's one KV cache, where the steps' own
+    entries are written but never read: steps ``j >= 2`` reuse step 1's sparse top-k, which indexes depth-1 entries
+    only. So the query at depth ``j``, position ``s`` (RoPE position ``s + j - 1``) attends to depth 1's keys/values
+    through depth 1's top-k for position ``s``, and runs no indexer. Needs the layer's attention to be megatron-core's
+    ``DSAttention`` with top-k index sharing (``dsa_indexer_topk_freq > 1``).
+
+    ``"unrolled"``: megatron-core's repeated-layer chain: each depth reruns the layer over the whole sequence, its
+    queries attending to its own keys with a fresh top-k. No vLLM draft step computes this."""
+    depth_loss_gamma: Optional[float] = None
+    """Weight depth ``j``'s draft loss by ``exp(-(j - 1) / gamma)``, normalized over the depths to sum to 1.
+    ``None``: the plain mean over depths."""
     loss_weight: float = 0.1
     """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean over
     the whole mini-batch. See ``MegatronConfig.mtp_loss_weight``."""
@@ -1866,6 +1887,14 @@ class MTPConfig(BaseConfig):
     def __post_init__(self) -> None:
         if self.loss_type not in MTP_LOSS_TYPES:
             raise ValueError(f"trainer.mtp.loss_type must be one of {MTP_LOSS_TYPES}, got {self.loss_type!r}.")
+        if self.train_depths < 1:
+            raise ValueError(f"trainer.mtp.train_depths must be >= 1, got {self.train_depths}")
+        if self.depth_attention not in MTP_DEPTH_ATTENTION:
+            raise ValueError(
+                f"trainer.mtp.depth_attention must be one of {MTP_DEPTH_ATTENTION}, got {self.depth_attention!r}"
+            )
+        if self.depth_loss_gamma is not None and self.depth_loss_gamma <= 0:
+            raise ValueError(f"trainer.mtp.depth_loss_gamma must be > 0 or None, got {self.depth_loss_gamma}")
         if self.lr is not None and self.lr <= 0:
             raise ValueError(f"trainer.mtp.lr must be > 0, got {self.lr}")
 
