@@ -88,7 +88,7 @@ def test_chunked_matches_non_chunked(tp_group, chunk_size, with_oov_targets):
     # introduces ~1e-6 rounding noise. A loose tolerance still rules out real bugs.
     torch.testing.assert_close(out_chunk, out_ref, atol=1e-5, rtol=1e-5)
 
-    # Gradient parity. Both paths use the same scatter-add formulation, so the
+    # Gradient parity. Both paths use the same target-scatter formulation, so the
     # tolerance can be tight relative to the bf16-logits/fp32-grad pipeline.
     torch.testing.assert_close(grad_chunk, grad_ref, atol=1e-5, rtol=1e-4)
 
@@ -109,7 +109,7 @@ def test_chunked_matches_non_chunked_edge_cases(tp_group, case):
 
     Covers configurations the main sweep does not: ``seq_len=1`` (chunk loop runs
     once with ``chunk_len=1``), a target_mask that is entirely False or entirely
-    True (the empty-``scatter_add_`` path), and a very small vocab that stresses
+    True (the empty-``scatter_`` path), and a very small vocab that stresses
     the masked-select/scatter arithmetic.
     """
     batch_size, seq_len, vocab_size, chunk_size, mask_mode = case
@@ -138,14 +138,14 @@ def test_chunked_matches_non_chunked_edge_cases(tp_group, case):
     torch.testing.assert_close(grad_chunk, grad_ref, atol=1e-5, rtol=1e-4)
 
 
-def test_chunked_backward_uses_scatter_add_path(tp_group):
-    """Chunked backward uses ``scatter_add_`` and does not materialize one_hot.
+def test_chunked_backward_scatters_target_grads(tp_group):
+    """Chunked backward writes target grads with a flat ``scatter_`` and does not materialize one_hot.
 
-    Asserts the implementation contract directly: ``scatter_add_`` must be
-    invoked during backward, and ``torch.nn.functional.one_hot`` must not.
-    Verifying the code path via mocks is more reliable than a peak-memory
-    assertion, which is sensitive to caching allocator behaviour and other
-    in-flight tensors.
+    Asserts the implementation contract directly: a flat (1-D) ``scatter_`` of
+    the chosen-token grads must run during backward, and
+    ``torch.nn.functional.one_hot`` must not. Verifying the code path via mocks
+    is more reliable than a peak-memory assertion, which is sensitive to
+    caching allocator behaviour and other in-flight tensors.
 
     We patch ``F.one_hot`` after ``forward`` has finished (forward doesn't use
     it either; restricting the patch window keeps the assertion tight to the
@@ -168,20 +168,22 @@ def test_chunked_backward_uses_scatter_add_path(tp_group):
 
     out = ChunkedDistributedLogprob.apply(logits, target, 0, vocab_size, chunk_size, tp_group, False)
 
-    real_scatter_add_ = torch.Tensor.scatter_add_
-    scatter_add_calls = []
+    real_scatter_ = torch.Tensor.scatter_
+    flat_scatter_calls = []
 
-    def _tracking_scatter_add_(self, dim, index, src):
-        scatter_add_calls.append((tuple(self.shape), int(dim), tuple(index.shape)))
-        return real_scatter_add_(self, dim, index, src)
+    def _tracking_scatter_(self, dim, index, src, **kwargs):
+        if self.ndim == 1 and isinstance(src, torch.Tensor):
+            flat_scatter_calls.append(tuple(index.shape))
+        return real_scatter_(self, dim, index, src, **kwargs)
 
     with (
         patch(
             "torch.nn.functional.one_hot",
             side_effect=AssertionError("one_hot must not be called in chunked backward"),
         ),
-        patch.object(torch.Tensor, "scatter_add_", _tracking_scatter_add_),
+        patch.object(torch.Tensor, "scatter_", _tracking_scatter_),
     ):
         out.sum().backward()
 
-    assert scatter_add_calls, "Chunked backward must call scatter_add_ to place chosen-token grads"
+    # One write per in-vocab target: every target here is in the local shard.
+    assert flat_scatter_calls == [(batch_size * seq_len,)], flat_scatter_calls
