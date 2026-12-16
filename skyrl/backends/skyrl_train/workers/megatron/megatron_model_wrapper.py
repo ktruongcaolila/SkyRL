@@ -46,6 +46,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
 from skyrl.backends.skyrl_train.mtp.adapter import project_mtp_hidden_to_logits
 from skyrl.backends.skyrl_train.mtp.draft_loss import (
     distribution_valid_mask,
+    mtp_draft_mask,
     mtp_draft_token_counts,
     mtp_hard_label_draft_loss,
     segment_real_lengths,
@@ -59,7 +60,6 @@ from skyrl.backends.skyrl_train.mtp.soft_ce import (
     draft_soft_ce,
     draft_soft_ce_topk,
     rolled_draft_teacher_entropy,
-    shift_mask_for_mtp,
     unpadded_vocab_shard_width,
 )
 from skyrl.backends.skyrl_train.utils.ppo_utils import (
@@ -563,17 +563,16 @@ class MegatronModelWrapper:
         # under CP and PP but not the fused LM head. validate_megatron_cfg enforces each loss type's limits before
         # model load.
         mtp_hard_label = mtp_enabled and mcfg.mtp_loss_type == MTPLossType.HARD_LABEL
-        # The hard-label draft loss is a token mean over the step's scored action tokens (every microbatch and DP
-        # rank; one call is one optimizer step), as the policy loss's reduction is: each microbatch scores its share
-        # against these per-depth counts. The distribution loss uses the step normalization (num_mtp_tokens).
+        # The draft loss is a token mean over the step's trained positions (every microbatch and DP rank; one call
+        # is one optimizer step), as the policy loss's reduction is: each microbatch scores its share against these
+        # per-depth counts. Both loss types train the same positions (mtp_draft_mask).
         mtp_token_counts = (
             mtp_draft_token_counts(
                 micro_batches,
                 int(model_config.mtp_num_layers),
-                loss_type=MTPLossType.HARD_LABEL,
-                packed=self.remove_microbatch_padding,
+                generations_only=mcfg.mtp_train_on_generations_only,
             )
-            if mtp_hard_label
+            if mtp_enabled
             else None
         )
 
@@ -802,11 +801,11 @@ class MegatronModelWrapper:
                 **score_centering_kwargs,
             )
 
-            # Decoupled MTP / draft loss: hard-label CE on the generated tokens, or soft-CE distillation of
-            # the detached-input MTP head against the policy's own next-token distribution (full-vocab, or
-            # top-k when mtp_loss_topk is set). Each depth's masked sum is normalized over the whole optimizer
-            # step: hard-label by the step's scored action tokens (mtp_draft_token_counts), distribution by
-            # normalization.num_mtp_tokens, like entropy.
+            # Decoupled MTP / draft loss: hard-label CE on the sequence's tokens, or soft-CE distillation of the
+            # detached-input MTP head against the policy's own next-token distribution (full-vocab, or top-k when
+            # mtp_loss_topk is set), at the positions mtp_draft_mask trains (by default those whose target is a
+            # generated token). Each depth's masked sum is normalized over the whole optimizer step by its trained
+            # positions (mtp_draft_token_counts).
             draft_loss, draft_metrics = None, {}
             if mtp_hard_label:
                 # forward_step stores the heads' hidden states for the fused LM head, their logits otherwise.
@@ -835,6 +834,8 @@ class MegatronModelWrapper:
                     fused_backend=self._fused_lm_head_backend,
                     token_counts=mtp_token_counts,
                     softcap=self._logit_softcap,
+                    generations_only=mcfg.mtp_train_on_generations_only,
+                    real_sample_mask=loss_inputs.real_sample_mask,
                 )
                 student_outputs = None
             elif mtp_enabled:
@@ -846,15 +847,12 @@ class MegatronModelWrapper:
                 cp_group, cp_size = mpu.get_context_parallel_group(), mpu.get_context_parallel_world_size()
                 # Under THD sample packing the teacher (logits) and student logits are packed
                 # ([1, T / CP, vocab]); mask them with the packed real-token mask, per segment from the real lengths
-                # (distribution_valid_mask), on this CP rank's shard. Otherwise the [batch, seq] attention mask
-                # aligns with the de-padded logits.
+                # and on generations only the packed generated tokens (distribution_valid_mask), on this CP rank's
+                # shard. Otherwise mtp_draft_mask's [batch, seq] layout aligns with the de-padded logits.
                 packed = loss_inputs.packed
-                draft_mask = (
-                    loss_inputs.mtp_packed_mask
-                    if packed
-                    else loss_inputs.attention_mask & loss_inputs.real_sample_mask.to(torch.bool)[:, None]
-                ).to(logits.dtype)
+                generations_only = mcfg.mtp_train_on_generations_only
                 if packed:
+                    draft_mask = loss_inputs.mtp_packed_mask.to(logits.dtype)
                     segment_lengths = segment_real_lengths(loss_inputs.attention_mask, loss_inputs.sub_seq_lengths)
                 vocab_size_tp = logits.shape[-1]
                 # Undo the in-place temperature scaling so the teacher is the true policy distribution.
@@ -880,8 +878,9 @@ class MegatronModelWrapper:
                 for layer_idx, student_logits in enumerate(student_logits_list):
                     if true_shard_width != vocab_size_tp:
                         student_logits = student_logits[..., :true_shard_width]
-                    # The positions whose teacher, layer_idx + 1 tokens on, is a real token of the same row or
-                    # packed segment (see build_teacher_logits).
+                    # The positions mtp_draft_token_counts counts (mtp_draft_mask): those whose target, layer_idx + 2
+                    # tokens on, and so their teacher (see build_teacher_logits), is a real token of the same row or
+                    # packed segment, and on generations only a generated token.
                     if packed:
                         layer_mask = draft_mask * distribution_valid_mask(
                             segment_lengths,
@@ -889,12 +888,18 @@ class MegatronModelWrapper:
                             loss_inputs.cu_seqlens_padded,
                             cp_size,
                             mpu.get_context_parallel_rank(),
+                            loss_inputs.mtp_packed_generated if generations_only else None,
                         ).to(device=draft_mask.device, dtype=draft_mask.dtype)
                     else:
-                        layer_mask = shift_mask_for_mtp(draft_mask, layer_idx)
-                    num_layer_tokens = torch.tensor(
-                        normalization.num_mtp_tokens(layer_idx + 1), dtype=torch.float32, device=layer_mask.device
-                    )
+                        layer_mask = mtp_draft_mask(
+                            layer_idx,
+                            loss_inputs.attention_mask,
+                            num_actions,
+                            loss_mask,
+                            generations_only=generations_only,
+                            real_sample_mask=loss_inputs.real_sample_mask,
+                        ).to(logits.dtype)
+                    num_layer_tokens = mtp_token_counts[layer_idx]
                     if mtp_loss_topk:
                         # Top-k draft loss: O(seq*k) memory, no full-vocab softmax. At CP=1 top-k runs on the
                         # un-rolled policy logits and only the small [B, S, k] result is rolled, by the teacher's

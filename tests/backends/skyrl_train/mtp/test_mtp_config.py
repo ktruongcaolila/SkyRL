@@ -191,6 +191,25 @@ def test_mtp_loss_type_parses_from_yaml_and_cli():
         SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.loss_type=hard-label"])
 
 
+@pytest.mark.parametrize("loss_type", ["hard_label", "distribution"])
+def test_mtp_train_on_generations_only_defaults_to_true_and_propagates(loss_type):
+    """``false`` trains either loss on the prompt too, set from YAML or the CLI."""
+    assert MTPConfig().train_on_generations_only is MegatronConfig().mtp_train_on_generations_only is True
+    assert not MTPConfig.from_dict_config(
+        OmegaConf.create("train_on_generations_only: false")
+    ).train_on_generations_only
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "trainer.mtp.enabled=true",
+            f"trainer.mtp.loss_type={loss_type}",
+            "trainer.mtp.train_on_generations_only=false",
+        ]
+    )
+    _apply_mtp_config(cfg)
+    assert cfg.trainer.policy.megatron_config.mtp_train_on_generations_only is False
+    assert "train_on_generations_only: false" in [line.strip() for line in get_config_as_yaml_str(cfg).splitlines()]
+
+
 @pytest.mark.parametrize(
     ("loss_type", "topk", "raises"),
     [("hard_label", 256, True), ("hard_label", None, False), ("distribution", 256, False)],

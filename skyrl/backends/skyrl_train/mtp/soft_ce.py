@@ -30,7 +30,8 @@ def build_teacher_logits(
     Depth ``k`` predicts ``seq[t+k+2]`` at position ``t``, whose teacher distribution is the policy's
     own distribution at ``t+k+1`` — i.e. ``main_logits`` rolled left by ``k+1`` (detached, so no
     gradient reaches the policy). The wrapped tail positions are invalid; the caller's loss mask zeros
-    them (see ``shift_mask_for_mtp``, or ``distribution_valid_mask`` when packed).
+    them (``draft_loss.mtp_draft_mask``, or ``distribution_valid_mask`` when packed, which also drop the last
+    ``k + 2``: their target is no real token).
     """
     shift = mtp_layer_number + 1
     if cp_group is None or cp_group.size() <= 1:

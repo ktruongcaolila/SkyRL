@@ -26,6 +26,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     to_te_attention_mask,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
+from skyrl.backends.skyrl_train.mtp.draft_loss import generated_token_mask
 from skyrl.backends.skyrl_train.training_batch import (
     PACKED_BATCH_FIELD_TYPES,
     BatchField,
@@ -284,6 +285,9 @@ class LossInputs(LossTensors):
     # Packed MTP, hard-label loss: the full ``[1, T]`` packed token ids before CP sharding. Each depth
     # rolls them by its own shift, so its targets are right across CP chunk boundaries.
     mtp_packed_sequences: Optional[torch.Tensor] = None
+    # Packed MTP, distribution loss: the same full stream's ``[1, T]`` bool generated-token mask
+    # (``generated_token_mask``), which it shifts per depth to train on generations only.
+    mtp_packed_generated: Optional[torch.Tensor] = None
     sample_support: Optional[PreparedSampleSupport] = None
     # Block-sparse fused LM head: the positions whose next token is trained, in the logits' layout.
     active_mask: Optional[torch.Tensor] = None
@@ -392,10 +396,8 @@ def _build_active_mask(loss_mask: torch.Tensor, num_actions: int, sequence_lengt
         raise ValueError(f"Expected loss_mask shape [batch, {num_actions}], got {tuple(loss_mask.shape)}")
     if num_actions > sequence_length - 1:
         raise ValueError(f"num_actions={num_actions} exceeds the {sequence_length - 1} prediction rows")
-    active_mask = torch.zeros((loss_mask.shape[0], sequence_length - 1), dtype=torch.bool, device=loss_mask.device)
-    if num_actions > 0:
-        active_mask[:, -num_actions:] = loss_mask > 0
-    return active_mask
+    # Prediction row t predicts token t + 1.
+    return generated_token_mask(loss_mask, num_actions, sequence_length)[:, 1:]
 
 
 def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: MicrobatchFeatures) -> RankMicrobatch:
@@ -515,6 +517,9 @@ def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: Microb
         elif features.mtp:
             real_tokens = attention_mask & loss_inputs.real_sample_mask.to(torch.bool)[:, None]
             loss_inputs.mtp_packed_mask = layout.place(real_tokens.to(torch.float32), 0.0)
+            if loss_inputs.loss_mask is not None:
+                generated = generated_token_mask(loss_inputs.loss_mask, num_actions, loss_inputs.seq_len)
+                loss_inputs.mtp_packed_generated = layout.full().place(generated, False)
     else:
         if sample_support is None or features.mtp_hard_label:
             loss_inputs.sequences = sequences

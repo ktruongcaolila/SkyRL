@@ -26,11 +26,10 @@ trainable generated tokens (the RL loss mask on its own token; the prompt is 0).
   in lockstep, so depth 1 has ``mtp_labels[t] = x_{t+2}`` and ``mask[t] = g_{t+2}`` for ``t <= L-3``,
   and zero-filled ``mask[L-2] = mask[L-1] = 0``: the targets ``j in [2, L-1]`` with ``g_j = 1``. Packed
   rolls run per segment over ``cu_seqlens_q_padded``.
-* SkyRL, ``target_shift = 2``: column ``s`` scores ``x_{s+2}``, and ``mtp_action_aligned`` stops at
-  ``end = cols - 1``, dropping the two columns whose targets wrap (Megatron's zero-filled slots). Action
-  token ``j`` counts iff ``g_j = 1`` and position ``j - 2`` is a real token of the same row: the same
-  target set and denominator. ``j = 1`` (after a 1-token prompt, row 2 below) has no head position on
-  either side.
+* SkyRL, ``target_shift = 2``: column ``s`` scores ``x_{s+2}``, and ``mtp_draft_mask`` has no head in the
+  two columns whose targets wrap (Megatron's zero-filled slots). Token ``j`` counts iff ``g_j = 1`` and
+  position ``j - 2`` is a real token of the same row: the same target set and denominator. ``j = 1``
+  (after a 1-token prompt, row 2 below) has no head position on either side.
 
 A caller that passes ``labels`` (the SFT convention) must pass the mask already in label coordinates.
 SkyRL's production forward passes neither, so the native loss, were it not disabled, would score every
@@ -87,7 +86,6 @@ from skyrl.backends.skyrl_train.mtp.native_loss_patch import (
     _skyrl_skip_native_mtp_loss,
     disable_native_mtp_loss,
 )
-from skyrl.train.config.config import MTPLossType
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
 from skyrl.train.utils import get_ray_pg_ready_with_timeout
 
@@ -384,19 +382,18 @@ def compare_hard_label_vs_native(
                 )
             ],
             len(student_hidden),
-            loss_type=MTPLossType.HARD_LABEL,
-            packed=inp["psp"] is not None,
         )
 
         aligned = []
-        orig_align = draft_loss.mtp_action_aligned
+        orig_align = draft_loss.mtp_target_aligned
 
         def align_spy(*args, **kwargs):
             lp, valid = orig_align(*args, **kwargs)
-            aligned.append((lp.detach().clone(), valid.detach().clone()))
+            # The action tokens' scores: the last num_actions columns.
+            aligned.append((lp[:, -num_actions:].detach().clone(), valid[:, -num_actions:].detach().clone()))
             return lp, valid
 
-        draft_loss.mtp_action_aligned = align_spy
+        draft_loss.mtp_target_aligned = align_spy
         try:
             loss = draft_loss.mtp_hard_label_draft_loss(
                 hidden_list if fused else logits_list,
@@ -417,7 +414,7 @@ def compare_hard_label_vs_native(
                 token_counts=token_counts,
             )
         finally:
-            draft_loss.mtp_action_aligned = orig_align
+            draft_loss.mtp_target_aligned = orig_align
         loss.backward()
         del hidden_list, logits_list, student_hidden
         tracker = mtp_mod.MTPLossLoggingHelper.tracker

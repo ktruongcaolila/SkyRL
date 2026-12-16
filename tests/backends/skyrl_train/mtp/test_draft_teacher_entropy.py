@@ -85,7 +85,7 @@ def _worker(rank, tp, cp, packed, port, ret):
             attention_mask[2] = 1
             full_vocab = _logits((3, 10))
             masks = [shift_mask_for_mtp(attention_mask, d) for d in range(DEPTHS)]
-        norm = torch.tensor(17.0)  # the mini-batch's count, as num_mtp_tokens gives it
+        norm = torch.tensor(17.0)  # the mini-batch's count, as mtp_draft_token_counts gives it
 
         token_entropy = model_utils.vocab_parallel_entropy(full_vocab[..., shard].contiguous(), chunk_size=4)
         results = []
