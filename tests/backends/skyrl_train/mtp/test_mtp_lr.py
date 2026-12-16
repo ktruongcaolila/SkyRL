@@ -2,7 +2,8 @@
 
 The heads get their own Megatron optimizer parameter group, matched by name, and Megatron's scheduler drives it
 between ``mtp_lr`` and a proportionally scaled ``min_lr`` with the policy's warmup and decay. A ``skyrl_mtp_heads`` tag
-on the heads' groups finds them for the ``mtp_lr`` metric.
+on the heads' groups finds them for the ``mtp_lr`` metric, and for ``trainer.mtp.lr_warmup_steps``, a linear warmup of
+those groups only.
 """
 
 import os
@@ -24,6 +25,7 @@ from megatron.core.optimizer_param_scheduler import (
 )
 
 from skyrl.backends.skyrl_train.distributed.megatron.optimizer import (  # noqa: E402
+    MTPHeadWarmupParamScheduler,
     get_megatron_optimizer,
     mtp_heads_lr,
     mtp_lr_config_overrides,
@@ -104,9 +106,10 @@ def test_megatron_keeps_the_heads_tag_on_their_groups_only():
     assert _tagged_param_ids(groups) == _mtp_param_ids(model)
 
 
-def _scheduler(optimizer, lr_decay_style="constant"):
-    return OptimizerParamScheduler(
+def _scheduler(optimizer, lr_decay_style="constant", cls=OptimizerParamScheduler, **kwargs):
+    return cls(
         optimizer,
+        **kwargs,
         init_lr=0.0,
         max_lr=1e-6,
         min_lr=5e-7,
@@ -131,6 +134,51 @@ def test_scheduler_drives_the_heads_group_at_its_own_lr():
     sched.step(5)  # past warmup: each at its own peak
     lrs = sorted({round(g["lr"], 12) for g in groups})
     assert lrs == [pytest.approx(1e-6), pytest.approx(3e-5)]
+
+
+def test_mtp_lr_warmup_sets_only_the_heads_groups_from_their_max_lr_and_resumes():
+    """Step n of a 4-step head warmup sets the heads' lr to 3e-5 * n / 4, whatever the policy's own 2-step warmup
+    gives; from step 4 the heads follow the policy's schedule (here constant at their max lr)."""
+    _, groups, _ = _groups()
+    optimizer = SimpleNamespace(param_groups=groups)
+    warmup = dict(cls=MTPHeadWarmupParamScheduler, mtp_max_lr=3e-5, mtp_lr_warmup_steps=4)
+    sched = _scheduler(optimizer, **warmup)
+    for increment, policy_lr, heads_lr in ((1, 5e-7, 3e-5 / 4), (2, 1e-6, 3e-5 * 3 / 4), (1, 1e-6, 3e-5)):
+        sched.step(increment)
+        assert sorted({round(g["lr"], 12) for g in groups}) == [pytest.approx(policy_lr), pytest.approx(heads_lr)]
+        if increment == 2:  # a resumed run continues the warmup from the checkpointed step
+            resumed = _scheduler(optimizer, **warmup)
+            resumed.load_state_dict(sched.state_dict())
+            assert mtp_heads_lr(optimizer, 3e-5) == pytest.approx(heads_lr)
+
+
+def test_mtp_lr_warmup_does_not_compound():
+    """Re-running a step (step(0)) leaves the heads' lr unchanged."""
+    _, groups, _ = _groups()
+    optimizer = SimpleNamespace(param_groups=groups)
+    sched = _scheduler(optimizer, cls=MTPHeadWarmupParamScheduler, mtp_max_lr=3e-5, mtp_lr_warmup_steps=4)
+    sched.step(1)
+    for _ in range(3):
+        sched.step(0)
+        assert mtp_heads_lr(optimizer, 3e-5) == pytest.approx(3e-5 / 4)
+
+
+def test_mtp_lr_warmup_fills_a_tensor_lr_in_place():
+    _, groups, _ = _groups()
+    for g in groups:
+        g["lr"] = torch.tensor(0.0)
+    held = [g["lr"] for g in groups]
+    optimizer = SimpleNamespace(param_groups=groups)
+    sched = _scheduler(optimizer, cls=MTPHeadWarmupParamScheduler, mtp_max_lr=3e-5, mtp_lr_warmup_steps=4)
+    sched.step(1)
+    assert all(g["lr"] is t for g, t in zip(groups, held))
+    assert sorted({round(float(g["lr"]), 12) for g in groups}) == [pytest.approx(5e-7), pytest.approx(3e-5 / 4)]
+
+
+def test_mtp_lr_warmup_needs_the_heads_max_lr():
+    _, groups, _ = _groups()
+    with pytest.raises(AssertionError, match="needs trainer.mtp.lr"):
+        _scheduler(SimpleNamespace(param_groups=groups), cls=MTPHeadWarmupParamScheduler, mtp_lr_warmup_steps=4)
 
 
 def _scheduled_without_heads_group():

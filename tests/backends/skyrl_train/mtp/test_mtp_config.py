@@ -296,3 +296,11 @@ def test_mtp_lr_validation():
     for enabled in (True, False):
         with pytest.raises(ValueError, match="must be > 0"):
             MTPConfig(enabled=enabled, lr=0.0)
+
+
+def test_mtp_lr_warmup_steps_needs_an_own_lr():
+    cfg = SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.lr=1e-4", "trainer.mtp.lr_warmup_steps=10"])
+    assert cfg.trainer.mtp.lr_warmup_steps == 10
+    for bad in (["trainer.mtp.lr_warmup_steps=10"], ["trainer.mtp.lr=1e-4", "trainer.mtp.lr_warmup_steps=-1"]):
+        with pytest.raises(ValueError, match="trainer.mtp.lr_warmup_steps must be >= 0 and needs trainer.mtp.lr"):
+            SkyRLTrainConfig.from_cli_overrides(bad)
