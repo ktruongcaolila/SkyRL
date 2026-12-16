@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from skyrl.backends.skyrl_train.mtp.draft_loss import (
+    combine_depth_losses,
     distribution_valid_lengths,
     distribution_valid_mask,
     mtp_action_aligned,
@@ -168,3 +169,13 @@ def test_draft_token_counts_cover_every_microbatch_and_dp_rank(monkeypatch, loss
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda t, group: t.mul_(dp_size))
     counts = mtp_draft_token_counts(micro_batches, 2, loss_type=loss_type, packed=packed)
     torch.testing.assert_close(counts, torch.tensor(expected, dtype=torch.float32))
+
+
+def test_combine_depth_losses_weights_depth_j_by_exp_minus_j_minus_1_over_gamma():
+    per_depth = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True)
+    torch.testing.assert_close(combine_depth_losses(per_depth), per_depth.mean())
+    weights = torch.exp(-torch.arange(4.0) / 2.0)
+    loss = combine_depth_losses(per_depth, gamma=2.0)
+    torch.testing.assert_close(loss, (per_depth * weights).sum() / weights.sum())
+    loss.backward()
+    torch.testing.assert_close(per_depth.grad, weights / weights.sum())
