@@ -194,6 +194,38 @@ def test_mtp_loss_type_parses_from_yaml_and_cli():
         SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.loss_type=hard-label"])
 
 
+def test_mtp_train_on_generations_only_defaults_to_true_and_propagates():
+    assert MTPConfig().train_on_generations_only is MegatronConfig().mtp_train_on_generations_only is True
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "trainer.mtp.enabled=true",
+            "trainer.mtp.loss_type=distribution",
+            "trainer.mtp.train_on_generations_only=false",
+        ]
+    )
+    _apply_mtp_config(cfg)
+    assert cfg.trainer.policy.megatron_config.mtp_train_on_generations_only is False
+    assert "train_on_generations_only: false" in [line.strip() for line in get_config_as_yaml_str(cfg).splitlines()]
+
+
+def test_mtp_train_on_every_token_is_accepted_for_both_losses():
+    """``false`` trains either loss on the prompt too, from YAML, the CLI or the dataclass; the distribution loss
+    still needs MTP on."""
+    assert not MTPConfig(loss_type="hard_label", train_on_generations_only=False).train_on_generations_only
+    assert not MTPConfig.from_dict_config(
+        OmegaConf.create("train_on_generations_only: false")
+    ).train_on_generations_only
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        ["trainer.mtp.enabled=true", "trainer.mtp.train_on_generations_only=false"]
+    )
+    assert cfg.trainer.mtp.loss_type == "hard_label"
+    _apply_mtp_config(cfg)
+    assert cfg.trainer.policy.megatron_config.mtp_train_on_generations_only is False
+    assert MTPConfig(enabled=True, loss_type="distribution", train_on_generations_only=False).enabled
+    with pytest.raises(ValueError, match="trainer.mtp.loss_type='distribution' needs trainer.mtp.enabled=true"):
+        MTPConfig(loss_type="distribution", train_on_generations_only=False)
+
+
 def _mtp_config_from(source: str, **fields) -> MTPConfig:
     """``trainer.mtp`` built from ``fields`` through one config entry point: the dataclass, YAML or CLI overrides."""
     if source == "dataclass":

@@ -36,8 +36,8 @@ def build_teacher_logits(
     # at position t + d + 1, so the teacher is the policy's output d + 1 positions on: main_logits rolled left by
     # d + 1. Depth 0: student at t, teacher at t + 1, both for token t + 2. A row's (packed segment's) last d + 1 real
     # tokens and its padding have no teacher in it: the roll wraps or reads the next segment there, and the loss mask
-    # drops them (shift_mask_for_mtp, or distribution_valid_mask when packed). The teacher is detached, so this
-    # alignment leaves the policy's loss and gradient unchanged.
+    # drops them (mtp_draft_mask, or distribution_valid_mask when packed, which also drop the last d + 2: their target
+    # is no real token). The teacher is detached, so this alignment leaves the policy's loss and gradient unchanged.
     shift = mtp_layer_number + 1
     if cp_group is None or cp_group.size() <= 1:
         return torch.roll(main_logits.detach(), shifts=-shift, dims=1)

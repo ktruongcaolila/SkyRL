@@ -67,6 +67,7 @@ The high-level knob:
 | `trainer.mtp.depth_loss_gamma` | `null` | Weight depth `j`'s loss by `exp(-(j-1)/gamma)`, normalized to sum to 1; `null` averages the depths. A deeper draft token only counts when the shallower ones are accepted, so its acceptance matters less. |
 | `trainer.mtp.loss_weight` | `0.1` | Weight `w` of the draft loss in `policy_loss + w * draft_loss`. The draft loss is a token mean over the whole mini-batch (every microbatch and DP rank), so each token weighs the same however the mini-batch is split. |
 | `trainer.mtp.loss_type` | `hard_label` | Draft loss. `distribution` distills the policy's untempered next-token distribution and logs its KL part as `mtp_kl_loss`; with the fused LM head it needs `trainer.fused_lm_head_logprob_backend=triton` (or `triton_block_sparse`). `hard_label` is cross-entropy on the generated tokens. Both run with CP, PP and the fused LM head. `distribution` needs `trainer.mtp.enabled=true`: with MTP off there are no heads to train, so config validation rejects it. |
+| `trainer.mtp.train_on_generations_only` | `true` | Train the draft heads only where the target is a generated token, the tokens speculative decoding drafts. Both losses train the same positions, `distribution` each against the policy's distribution there. `false` also trains on the prompt, every real position whose target is a real token of its sequence: for `hard_label`, cross-entropy on the prompt's real next tokens too, as in LM pretraining. |
 | `trainer.mtp.lr` | `null` | Peak learning rate of the MTP heads, in their own optimizer param group on the policy's schedule. `null` uses the policy's `optimizer_config.lr`. A pretrained head barely moves at an RL lr such as `1e-6`, so a head that should track the policy usually needs a larger one. |
 | `trainer.mtp.lr_warmup_steps` | `0` | Linear warmup of the heads' own lr (needs `trainer.mtp.lr`): optimizer step `n` sets it to `trainer.mtp.lr * n / lr_warmup_steps`, then the heads follow the policy's schedule. Without it, Adam's first steps move every head weight by about the full lr, which at a large `trainer.mtp.lr` can drop draft acceptance. |
 
@@ -79,6 +80,7 @@ Megatron-side fields tune the draft loss; most `distribution` runs only need `mt
 | `mtp_loss_chunk_size` | `1024` | Sequence-chunk size for the draft loss, to bound peak memory: `distribution` checkpoints each chunk of its full-vocab soft cross-entropy (and ignores it when `mtp_loss_topk` is set or under the fused LM head, which never builds the logits), `hard_label` chunks its log-prob computation. Numerically identical to no chunking. |
 | `mtp_loss_weight` | `0.1` | Set automatically from `trainer.mtp.loss_weight`. |
 | `mtp_loss_type` | `hard_label` | Set automatically from `trainer.mtp.loss_type`. Setting `distribution` here with `trainer.mtp.enabled=false` is rejected too. |
+| `mtp_train_on_generations_only` | `true` | Set automatically from `trainer.mtp.train_on_generations_only`. |
 
 ## Example
 

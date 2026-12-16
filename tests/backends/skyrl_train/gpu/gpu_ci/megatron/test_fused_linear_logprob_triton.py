@@ -1232,3 +1232,125 @@ def test_soft_target_teacher_gets_no_gradient() -> None:
     assert student.grad is not None and weight.grad is not None
     with pytest.raises(AssertionError, match="teacher_logits must be detached"):
         draft_soft_ce_fused(student, teacher, weight, torch.ones(2, 67, device=student.device))
+
+
+def _rl_rows(device, seq=24, num_actions=12):
+    """Left-padded prompts and right-padded responses: an interior masked response token, a 1-token prompt (shorter
+    than any MTP shift) and a masked last token, as ``test_mtp_hard_label_loss_vs_native._make_rl_batch``."""
+    rows = [(0, 12, [5]), (4, 9, []), (11, 12, []), (2, 3, [2])]  # first real column, response tokens, masked ones
+    attention = torch.zeros(len(rows), seq, dtype=torch.bool, device=device)
+    loss_mask = torch.zeros(len(rows), num_actions, device=device)
+    for row, (start, responses, masked) in enumerate(rows):
+        attention[row, start : seq - num_actions + responses] = True
+        loss_mask[row, :responses] = 1.0
+        loss_mask[row, masked] = 0.0
+    return attention, loss_mask
+
+
+def _packing(attention, multiple=4):
+    """Pack ``[batch, seq, X]`` into ``[1, T, X]`` as the policy does: each row's real tokens, padded to a multiple."""
+    lengths = attention.sum(-1)
+    cu = torch.cat([lengths.new_zeros(1), ((lengths + multiple - 1) // multiple * multiple).cumsum(0)])
+    rows = torch.full((int(cu[-1]),), -1, dtype=torch.long, device=attention.device)
+    cols = torch.zeros_like(rows)
+    for row in range(attention.shape[0]):
+        real = attention[row].nonzero().squeeze(1)
+        rows[cu[row] : cu[row] + len(real)], cols[cu[row] : cu[row] + len(real)] = row, real
+    held = rows >= 0
+
+    def pack(x):
+        out = x.new_zeros(1, rows.shape[0], x.shape[-1])
+        out[0, held] = x[rows[held], cols[held]]
+        return out
+
+    return cu, pack
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("head", ["logits", "fused_triton"])
+def test_generations_only_distribution_loss_scores_only_the_hard_label_positions(monkeypatch, head, packed) -> None:
+    """With ``train_on_generations_only`` the distribution draft loss, on either MTP output path and packed or not,
+    is the fp64 soft CE at the hard-label loss's positions only: those whose target ``depth + 2`` tokens on is a
+    loss-mask token, normalized by the hard-label count. The teacher elsewhere (the prompt's, the padding's) leaves
+    the loss bitwise unchanged and the head gets exactly no gradient there; on every token it would not."""
+    from skyrl.backends.skyrl_train.mtp.draft_loss import (
+        distribution_valid_mask,
+        generated_token_mask,
+        mtp_draft_mask,
+        segment_real_lengths,
+    )
+    from skyrl.backends.skyrl_train.mtp.soft_ce import (
+        build_teacher_logits,
+        draft_soft_ce,
+        draft_soft_ce_fused,
+    )
+
+    monkeypatch.setattr(fused_linear_logprob_triton, "FORCE_FP32_IEEE_PRECISION", True)
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(5)
+    seq, num_actions, hidden_size, vocab = 24, 12, 128, 300
+    attention, loss_mask = _rl_rows(device, seq, num_actions)
+    weight = torch.randn(vocab, hidden_size, device=device, generator=generator) * 0.15
+    policy = torch.randn(attention.shape[0], seq, hidden_size, device=device, generator=generator)
+    cu, pack = _packing(attention) if packed else (None, lambda x: x)
+
+    for depth in range(2):
+        shift = depth + 2
+        # The hard-label positions, enumerated as (row, head column); the policy predicts their targets depth + 1 on.
+        heads = [
+            (row, seq - num_actions + j - shift)
+            for row in range(attention.shape[0])
+            for j in range(num_actions)
+            if loss_mask[row, j] > 0
+            and seq - num_actions + j - shift >= 0
+            and attention[row, seq - num_actions + j - shift]
+        ]
+        count = mtp_draft_mask(depth, attention, num_actions, loss_mask).sum().float()
+        assert len(heads) == int(count) > 0
+
+        def draft_loss(policy_hidden, student_hidden, generations_only=True):
+            # The loss's mask as loss_func builds it: packed, from the packed generated tokens.
+            if packed:
+                generated = pack(generated_token_mask(loss_mask, num_actions, seq).unsqueeze(-1))[..., 0]
+                mask = distribution_valid_mask(
+                    segment_real_lengths(attention), depth, cu, generated=generated if generations_only else None
+                )
+            else:
+                mask = mtp_draft_mask(depth, attention, num_actions, loss_mask, generations_only=generations_only)
+            mask = mask.float()
+            student, policy_x = pack(student_hidden), pack(policy_hidden)
+            norm = count if generations_only else mask.sum()
+            if head == "logits":
+                teacher = build_teacher_logits(policy_x @ weight.t(), depth)
+                return draft_soft_ce(student @ weight.t(), teacher, mask, global_normalization_factor=norm)
+            return draft_soft_ce_fused(student, build_teacher_logits(policy_x, depth), weight, mask, norm)[0]
+
+        student = torch.randn(policy.shape, device=device, generator=generator).requires_grad_(True)
+        loss = draft_loss(policy, student)
+        loss.backward()
+
+        ref_student = student.detach().double().requires_grad_(True)
+        w = weight.double()
+        ref_loss = sum(
+            -(
+                torch.softmax(policy[row, col + depth + 1].double() @ w.t(), -1)
+                * torch.log_softmax(ref_student[row, col] @ w.t(), -1)
+            ).sum()
+            for row, col in heads
+        ) / len(heads)
+        ref_loss.backward()
+        tol = dict(atol=1e-5, rtol=1e-5) if head == "logits" else _tol_for_dtype(torch.float32)
+        torch.testing.assert_close(loss.double(), ref_loss, **tol)
+        torch.testing.assert_close(student.grad.double() * count, ref_student.grad * count, **tol)
+        scored = torch.zeros(attention.shape, dtype=torch.bool, device=device)
+        scored[tuple(torch.tensor(heads, device=device).t())] = True
+        assert torch.count_nonzero(student.grad[~scored]) == 0
+
+        # The policy at every column that is no scored head's teacher (the prompt's, padding): no effect at all.
+        teachers = torch.zeros_like(scored)
+        teachers[tuple((torch.tensor(heads, device=device) + torch.tensor([0, depth + 1], device=device)).t())] = True
+        noise = 10.0 * torch.randn(policy.shape, device=device, generator=generator) * (~teachers).unsqueeze(-1)
+        with torch.no_grad():
+            assert torch.equal(draft_loss(policy + noise, student), loss.detach())
+            # On every token the prompt's teacher counts, so the same change moves the loss.
+            assert not torch.equal(draft_loss(policy + noise, student, False), draft_loss(policy, student, False))
