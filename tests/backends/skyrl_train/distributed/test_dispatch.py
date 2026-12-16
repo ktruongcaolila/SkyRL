@@ -124,7 +124,7 @@ def test_pass_through_dispatch():
 
 
 def test_loss_fn_outputs_to_tensor_basic():
-    """Default key="logprobs", default pad_value=0.0: pads to [B, T_max]."""
+    """Default key="logprobs", default pad_value=0.0: pads to [B, T_max] in fp64."""
     outputs = [
         {"logprobs": [1.0, 2.0]},
         {"logprobs": [3.0, 4.0, 5.0]},
@@ -137,10 +137,11 @@ def test_loss_fn_outputs_to_tensor_basic():
             [3.0, 4.0, 5.0],
             [6.0, 0.0, 0.0],
         ],
-        dtype=torch.float32,
+        dtype=torch.float64,
     )
     assert tensor.shape == (3, 3)
-    assert tensor.dtype == torch.float32
+    # fp64 keeps the log-ratio of two forwards exact (numerics.selected_log_softmax).
+    assert tensor.dtype == torch.float64
     assert torch.equal(tensor, expected)
 
 
@@ -161,6 +162,7 @@ def test_loss_fn_outputs_to_tensor_custom_key_and_pad():
         dtype=torch.float32,
     )
     assert tensor.shape == (3, 4)
+    assert tensor.dtype == torch.float32
     assert torch.equal(tensor, expected)
 
 

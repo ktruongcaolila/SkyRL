@@ -9,6 +9,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
     PackedScatter,
     TokenLayout,
 )
+from skyrl.backends.skyrl_train.utils.numerics import LOGPROB_DTYPE
 from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import MemberWeight
 from skyrl.backends.skyrl_train.utils.packed_ragged_tensor import PackedRaggedTensor
 from skyrl.backends.skyrl_train.utils.sample_support import (
@@ -449,27 +450,38 @@ def _row_normalizers(
     shifted = _ShiftSupportToMax.apply(local_values, rows.local_rows, anchor, safe_max, peaked, tp_group)
     local_exp = shifted.exp()
     sampled_member = rows.local_vocab == rows.sampled_for_row[rows.local_rows]
+    # `shifted` rounds z - max; its rounding error is exactly representable in the same dtype, so the
+    # sampled member's error rides the existing reduction and restores z_a - max exactly in fp64.
+    shift_error = (
+        local_values.detach().to(LOGPROB_DTYPE)
+        - safe_max[rows.local_rows].to(LOGPROB_DTYPE)
+        - shifted.detach().to(LOGPROB_DTYPE)
+    ).to(shifted.dtype)
     local_stats = [
         rows.row_sum(local_exp.masked_fill(anchor, 0.0)),
         rows.row_sum(torch.where(anchor, local_exp, 0.0)),
         rows.row_sum(torch.where(sampled_member, shifted, 0.0)),
+        rows.row_sum(torch.where(sampled_member, shift_error, 0.0)),
     ]
     if compute_entropy:
         weights = local_exp if entropy_requires_grad else local_exp.detach()
         local_stats.append(rows.row_sum(weights * (shifted if entropy_requires_grad else shifted.detach())))
     global_stats = _tp_sum(torch.stack(local_stats), tp_group)
-    tail, top, sampled_score = global_stats[0], global_stats[1], global_stats[2]
+    tail, top, sampled_score, sampled_shift_error = global_stats[0], global_stats[1], global_stats[2], global_stats[3]
     # Exclude the maximum (top = exp(0) = 1) only where it dominates; on flatter rows top - 1 (exactly
     # zero) keeps its gradient direct, since rebuilding it from the others would cancel.
     torch.lt(tail.detach(), 1.0, out=peaked)
     excess = tail + torch.where(peaked, 0.0, top - 1.0)
     denominator = 1.0 + excess
     log_denominator = torch.log1p(excess)
-    row_logprobs = torch.where(rows.projected_rows, sampled_score - log_denominator, 0.0)
+    # Finish z_a - max - log_denominator in fp64 so the log-ratio is not rounded at |log p|
+    # (numerics.selected_log_softmax). The gradient stays on `sampled_score`, as the shift-to-max backward needs.
+    sampled = sampled_score.to(LOGPROB_DTYPE) + sampled_shift_error.detach().to(LOGPROB_DTYPE)
+    row_logprobs = torch.where(rows.projected_rows, sampled - log_denominator.to(LOGPROB_DTYPE), 0.0)
 
     row_entropy = None
     if compute_entropy:
-        weighted_sum = global_stats[3] if entropy_requires_grad else global_stats[3].detach()
+        weighted_sum = global_stats[4] if entropy_requires_grad else global_stats[4].detach()
         safe_denominator = torch.where(
             rows.projected_rows, denominator if entropy_requires_grad else denominator.detach(), 1.0
         )

@@ -31,8 +31,18 @@ def vocab_sum(value: torch.Tensor, group: dist.ProcessGroup | None) -> torch.Ten
     return result
 
 
-def _log_softmax(logits: torch.Tensor, group: dist.ProcessGroup | None) -> torch.Tensor:
-    """fp32/fp64 log-probs with each shard's leading exp(0) term kept out of the tail sum."""
+# Selected log-probs leave in fp64 so a log-ratio of two of them is not rounded at |log p| (arXiv 2611.18511, issue 1).
+LOGPROB_DTYPE = torch.float64
+
+
+def log_softmax_parts(
+    logits: torch.Tensor, group: dist.ProcessGroup | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(logits - max, max, log_normalizer)`` with ``log_softmax = (logits - max) - log_normalizer``.
+
+    Each shard's leading exp(0) term stays out of the tail sum. ``max`` and ``log_normalizer`` keep
+    the reduced dimension. The shifted logits are fp32/fp64 and may be overwritten by the caller.
+    """
     local_max, index = logits.max(dim=-1, keepdim=True)
     local_max = local_max.to(torch.promote_types(logits.dtype, torch.float32))
     maximum = local_max
@@ -42,7 +52,7 @@ def _log_softmax(logits: torch.Tensor, group: dist.ProcessGroup | None) -> torch
     shifted = logits - maximum
     tail = shifted.exp().scatter_(-1, index, 0.0).sum(dim=-1, keepdim=True)
     if group is None:
-        return shifted.sub_(tail.log1p_())
+        return shifted, maximum, tail.log1p_()
     # Ranks holding the global maximum count it apart from the tail (ties across
     # ranks need no extra collective); other ranks add their dropped term back.
     is_max = local_max == maximum
@@ -51,7 +61,32 @@ def _log_softmax(logits: torch.Tensor, group: dist.ProcessGroup | None) -> torch
     dist.all_reduce(stats, group=group)
     tail, count = stats.unbind(-1)
     log_normalizer = count.log() + torch.log1p(tail / count)
-    return shifted.sub_(log_normalizer.unsqueeze(-1))
+    return shifted, maximum, log_normalizer.unsqueeze(-1)
+
+
+def _log_softmax(logits: torch.Tensor, group: dist.ProcessGroup | None) -> torch.Tensor:
+    """fp32/fp64 log-probs over the (global) vocabulary."""
+    shifted, _, log_normalizer = log_softmax_parts(logits, group)
+    return shifted.sub_(log_normalizer)
+
+
+def selected_log_softmax(
+    logits: torch.Tensor, indices: torch.Tensor, maximum: torch.Tensor, log_normalizer: torch.Tensor
+) -> torch.Tensor:
+    """``z_a - max - log_normalizer`` at ``indices`` (keepdim), finished in fp64.
+
+    Rounding this sum to fp32 costs up to half an ulp of ``|log p|`` (about 2.4e-7 at log p = -7),
+    which can merge two nearly equal log-probs and lose their difference: the sampled log-ratio every
+    KL estimator and PPO ratio starts from. In fp64 the sum adds no rounding, so a log-ratio carries
+    only the error of the two fp32 log-normalizers, ``log1p(tail) <= |log p|``. The max is subtracted
+    exactly and never added back, unlike a ``log Z = max + log_normalizer`` interface, whose rounding
+    at ``|log Z|`` (about 25 for a 150k vocabulary) would be larger than either.
+
+    For the argmax token ``z_a == max``, so the result equals the fp32 value exactly; the gain is for
+    lower-probability tokens, where ``max - z_a`` makes up most of ``|log p|``.
+    """
+    selected = logits.gather(-1, indices).to(LOGPROB_DTYPE)
+    return selected.sub_(maximum.to(LOGPROB_DTYPE)).sub_(log_normalizer.to(LOGPROB_DTYPE))
 
 
 class _LogSoftmax(torch.autograd.Function):
@@ -94,7 +129,8 @@ class _SelectedLogprobs(torch.autograd.Function):
         ignored = labels == IGNORE_INDEX
         indices = labels.masked_fill(ignored, 0).unsqueeze(-1)
         ctx.save_for_backward(logits, indices, ignored)
-        selected = _log_softmax(logits, None).gather(-1, indices).squeeze(-1)
+        maximum, log_normalizer = log_softmax_parts(logits, None)[1:]
+        selected = selected_log_softmax(logits, indices, maximum, log_normalizer).squeeze(-1)
         return selected.masked_fill_(ignored, 0.0)
 
     @staticmethod
@@ -105,12 +141,13 @@ class _SelectedLogprobs(torch.autograd.Function):
         grad = log_probs.exp_().neg_()
         # 1 - exp(log p_y), without subtracting two values rounded to one.
         grad.scatter_(-1, indices, -expm1(selected))
-        grad.mul_(grad_output.unsqueeze(-1)).masked_fill_(ignored.unsqueeze(-1), 0.0)
+        # grad_output is fp64 (fp64 log-probs); cast the per-row scalar so the vocabulary math stays fp32.
+        grad.mul_(grad_output.to(grad.dtype).unsqueeze(-1)).masked_fill_(ignored.unsqueeze(-1), 0.0)
         return grad.to(logits.dtype), None
 
 
 def selected_logprobs(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Selected-token log probabilities with a cancellation-free first derivative."""
+    """Selected-token fp64 log probabilities with a cancellation-free first derivative."""
     return _SelectedLogprobs.apply(logits, labels)
 
 

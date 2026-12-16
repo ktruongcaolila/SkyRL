@@ -2,12 +2,14 @@ import pytest
 import torch
 
 from skyrl.backends.skyrl_train.utils.numerics import (
+    LOGPROB_DTYPE,
     entropy,
     expm1_minus_x,
     log_softmax,
     selected_logprobs,
     soft_cross_entropy,
 )
+from skyrl.backends.skyrl_train.utils.ppo_utils import compute_approx_kl
 
 
 @pytest.mark.parametrize("margin", [18.0, 40.0, 80.0])
@@ -149,3 +151,57 @@ def test_compiled_k3_preserves_small_gradients():
     compiled.backward()
     torch.testing.assert_close(compiled, eager, rtol=2e-6, atol=0)
     torch.testing.assert_close(ratio.grad, eager_ratio.grad, rtol=2e-6, atol=0)
+
+
+def test_selected_logprobs_keep_a_log_ratio_that_fp32_rounds_away():
+    """arXiv 2611.18511, issue 1: separately rounded log-probs can erase their small difference.
+
+    Here the change is in the sampled (non-argmax) logit, so it lives in ``z_a - max``, which fp64 keeps.
+    """
+    h = 2.0**-27  # moves the target logit by far less than half an fp32 ulp of its log-prob (~6)
+    policy = torch.tensor([[6.0, h]])
+    reference = torch.tensor([[6.0, 0.0]])
+    target = torch.tensor([1])
+
+    log_probs = selected_logprobs(policy, target)
+    base_log_probs = selected_logprobs(reference, target)
+    assert log_probs.dtype == base_log_probs.dtype == LOGPROB_DTYPE
+    # Rounded to fp32, the two log-probs are one value and the log-ratio is lost.
+    assert log_probs.float() == base_log_probs.float()
+
+    exact = torch.log_softmax(policy.double(), dim=-1)[0, 1] - torch.log_softmax(reference.double(), dim=-1)[0, 1]
+    log_ratio = log_probs - base_log_probs
+    # The fp32 log-normalizers cannot resolve the p_a * h shift in log Z (p_a ~ 2.5e-3), as in the paper.
+    torch.testing.assert_close(log_ratio[0], exact, rtol=5e-3, atol=0)
+
+    for estimator, expected in (("k1", exact), ("k2", exact.square() / 2), ("k3", exact.square() / 2)):
+        kl = compute_approx_kl(log_probs, base_log_probs, kl_estimator_type=estimator)
+        assert kl.dtype == LOGPROB_DTYPE
+        torch.testing.assert_close(kl[0], expected, rtol=1e-2, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_selected_logprobs_of_the_argmax_token_match_the_fp32_value_exactly(dtype):
+    """For the argmax token z_a == max, so log p = -log1p(tail) and finishing in fp64 changes nothing."""
+    logits = torch.tensor([[4.0, 1.5, -2.0, 0.25], [-1.0, 3.0, 2.875, -7.0]], dtype=dtype)
+    argmax = logits.argmax(dim=-1)
+    fp32 = log_softmax(logits).gather(-1, argmax.unsqueeze(-1)).squeeze(-1)
+    actual = selected_logprobs(logits, argmax)
+    assert fp32.dtype == torch.float32 and actual.dtype == LOGPROB_DTYPE
+    assert torch.equal(actual, fp32.to(LOGPROB_DTYPE))
+
+
+def test_a_log_ratio_below_the_fp32_log_normalizer_error_still_collapses():
+    """The fix removes the rounding at |log p|, not the fp32 log-normalizer's own error.
+
+    Moving a tail logit changes only log1p(tail). Here that change is far below half an fp32 ulp of
+    log1p(tail), so both models get the same log-normalizer and the log-ratio is exactly 0.
+    """
+    target = torch.tensor([1])
+    reference = torch.tensor([[6.0, 0.0, -3.0]])
+    policy = torch.tensor([[6.0, 0.0, -3.0 + 2.0**-21]])
+
+    exact = torch.log_softmax(policy.double(), dim=-1)[0, 1] - torch.log_softmax(reference.double(), dim=-1)[0, 1]
+    assert exact != 0
+    log_ratio = selected_logprobs(policy, target) - selected_logprobs(reference, target)
+    assert log_ratio[0] == 0

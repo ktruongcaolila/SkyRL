@@ -387,8 +387,9 @@ def test_entropy_rides_the_existing_tensor_parallel_reduction(tensor_parallel):
     max_op, sum_op = torch.distributed.ReduceOp.MAX, torch.distributed.ReduceOp.SUM
     assert len(with_entropy) == len(without_entropy) == 3 * TP_SIZE
     assert Counter(op for op, _ in with_entropy) == Counter(op for op, _ in without_entropy)
-    assert Counter(without_entropy) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (3, rows)): TP_SIZE})
-    assert Counter(with_entropy) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (4, rows)): TP_SIZE})
+    # tail, top, sampled score, sampled shift error (+ entropy).
+    assert Counter(without_entropy) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (4, rows)): TP_SIZE})
+    assert Counter(with_entropy) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (5, rows)): TP_SIZE})
 
 
 def test_tensor_parallel_shards_reduce_to_the_unsharded_entropy(tensor_parallel):
@@ -427,6 +428,42 @@ def test_support_scores_renormalize_over_the_support_not_the_vocabulary():
     expected = logits[0, 0, 3] - torch.logsumexp(logits[0, 0, [3, 7]], dim=0)
     torch.testing.assert_close(scores.logprobs[0, 0], expected)
     assert scores.logprobs[0, 0] > logits[0, 0].log_softmax(dim=-1)[3]
+
+
+def test_support_scores_keep_a_log_ratio_that_fp32_rounds_away():
+    """arXiv 2611.18511, issue 1: the sampled logit moves by far less than an fp32 ulp of z_a - max.
+
+    In fp32, h - 6 rounds to -6, so both rows would give one log-prob. The fp64 finish keeps h.
+    """
+    h = 2.0**-27
+    support = _from_grid(torch.tensor([[[0, 1, 2, -1]]], dtype=SAMPLE_SUPPORT_TORCH_DTYPE))
+
+    def score(logits):
+        logits = logits.reshape(1, 1, VOCAB).requires_grad_(True)
+        scores = sample_support_scores(
+            logits, torch.tensor([[1]]), *support, vocab_start_index=0, vocab_end_index=VOCAB, tp_group=None
+        )
+        return logits, scores.logprobs[0, 0]
+
+    reference = torch.full((VOCAB,), -30.0)
+    reference[:3] = torch.tensor([6.0, 0.0, -3.0])
+    policy = reference.clone()
+    policy[1] = h
+    _, base_log_prob = score(reference)
+    logits, log_prob = score(policy)
+    assert log_prob.dtype == torch.float64
+
+    members = [0, 1, 2]
+    exact = (policy.double()[1] - torch.logsumexp(policy.double()[members], 0)) - (
+        reference.double()[1] - torch.logsumexp(reference.double()[members], 0)
+    )
+    torch.testing.assert_close(log_prob - base_log_prob, exact, rtol=5e-3, atol=0)
+
+    # The value correction leaves the gradient on the fp32 path: d log p / d z = onehot - softmax(support).
+    log_prob.backward()
+    expected = -torch.softmax(policy.double()[members], 0)
+    expected[1] += 1
+    torch.testing.assert_close(logits.grad[0, 0, members].double(), expected, rtol=1e-6, atol=1e-7)
 
 
 def test_fused_projection_matches_explicit_logits_in_value_and_gradient():
@@ -1012,7 +1049,7 @@ def test_the_ragged_reduction_is_sized_by_support_rows_not_model_positions(
     )
 
     max_op, sum_op = torch.distributed.ReduceOp.MAX, torch.distributed.ReduceOp.SUM
-    assert Counter(tensor_parallel.calls) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (4, rows)): TP_SIZE})
+    assert Counter(tensor_parallel.calls) == Counter({(max_op, (rows,)): 2 * TP_SIZE, (sum_op, (5, rows)): TP_SIZE})
 
 
 def _tensor_parallel_fused_csr(fake, hidden, weight, sampled_ids, support, row_ids):

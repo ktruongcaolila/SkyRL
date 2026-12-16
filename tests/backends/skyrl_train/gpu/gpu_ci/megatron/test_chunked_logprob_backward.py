@@ -80,8 +80,8 @@ def test_chunked_matches_non_chunked(tp_group, chunk_size, with_oov_targets):
         chunk_size=chunk_size,
     )
 
-    # Output dtype contract: log-softmax upcasts to fp32 internally.
-    assert out_chunk.dtype == torch.float32
+    # Output dtype contract: log-softmax upcasts to fp32 internally; selected log-probs are fp64.
+    assert out_chunk.dtype == torch.float64
 
     # Forward parity. Both paths do the same fp32 math, but for small chunk sizes
     # the reduction order across chunks differs from the single-shot path, which
