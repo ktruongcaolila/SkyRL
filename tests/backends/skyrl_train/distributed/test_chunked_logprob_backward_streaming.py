@@ -114,3 +114,31 @@ def test_streamed_backward_matches_non_chunked_for_targeted_cases(tp_group, case
     assert grad_chunk.shape == grad_ref.shape == logits.shape
     assert grad_chunk.dtype == torch.float32
     assert torch.equal(grad_chunk, grad_ref), "streamed chunked grad must be bit-identical to non-chunked grad"
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1, 8])
+def test_confident_logprobs_preserve_target_gradient(tp_group, chunk_size):
+    from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
+        ChunkedDistributedLogprob,
+        DistributedLogprob,
+        FusedLinearChunkedDistributedLogprob,
+    )
+
+    logits = torch.tensor([[[0.0, -40.0, -40.0]]], requires_grad=True)
+    target = torch.tensor([[0]])
+    if chunk_size is None:
+        actual = DistributedLogprob.apply(logits, target, 0, 3, tp_group, False)
+    else:
+        actual = ChunkedDistributedLogprob.apply(logits, target, 0, 3, chunk_size, tp_group, False)
+    actual.sum().backward()
+    tail = 2 * torch.exp(torch.tensor(-40.0, dtype=torch.float64))
+    torch.testing.assert_close(actual.double(), -torch.log1p(tail).reshape(1, 1), rtol=2e-6, atol=0)
+    torch.testing.assert_close(logits.grad[0, 0, 0].double(), tail / (1 + tail), rtol=2e-6, atol=0)
+    assert logits.grad.sum().abs() < 1e-22
+
+    hidden = torch.ones(1, 1, 1, requires_grad=True)
+    weight = logits.detach().reshape(3, 1).requires_grad_(True)
+    fused = FusedLinearChunkedDistributedLogprob.apply(hidden, weight, target, 0, 3, 1, tp_group, False)
+    fused.sum().backward()
+    torch.testing.assert_close(fused, actual)
+    torch.testing.assert_close(weight.grad[:, 0], logits.grad[0, 0], rtol=2e-6, atol=0)

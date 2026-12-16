@@ -273,7 +273,8 @@ def _tp_sum(local: torch.Tensor, tp_group: torch.distributed.ProcessGroup | None
     total = local.detach().clone()
     if tp_group is not None and torch.distributed.get_world_size(tp_group) > 1:
         torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM, group=tp_group)
-    return total + local - local.detach()
+    # The zero-valued local term carries the gradient; every rank's value is the reduced total, bit for bit.
+    return total + (local - local.detach())
 
 
 @dataclass(frozen=True)
@@ -397,6 +398,29 @@ class _RowNormalizers:
     row_entropy: torch.Tensor | None
 
 
+class _ShiftSupportToMax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, values, row_ids, anchor, maximum, peaked, tp_group):
+        ctx.save_for_backward(row_ids, anchor)
+        # Filled by the caller once the forward reduction is known; read only in backward.
+        ctx.peaked = peaked
+        ctx.num_rows = maximum.numel()
+        ctx.tp_group = tp_group
+        # Exactly zero at the anchor, which equals the maximum.
+        return values - maximum[row_ids]
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        row_ids, anchor = ctx.saved_tensors
+        # Rows whose maximum dominates rebuild its gradient from the others; flatter rows keep it directly.
+        rebuilt = anchor & ctx.peaked[row_ids]
+        grad = grad_output.masked_fill(rebuilt, 0.0)
+        row_sum = grad.new_zeros(ctx.num_rows).index_add_(0, row_ids, grad)
+        if ctx.tp_group is not None and torch.distributed.get_world_size(ctx.tp_group) > 1:
+            torch.distributed.all_reduce(row_sum, group=ctx.tp_group)
+        return torch.where(rebuilt, -row_sum[row_ids], grad), None, None, None, None, None
+
+
 def _row_normalizers(
     local_values: torch.Tensor,
     rows: _SupportRows,
@@ -407,33 +431,52 @@ def _row_normalizers(
 ) -> _RowNormalizers:
     """Reduce each row's max, normalizer and sampled-member logit across the vocabulary shards.
 
-    One MAX and one stacked SUM collective; entropy, H = log Z - E_p[l - max], is another row of the
-    same SUM because both terms are sums over the members Z already sums over.
+    On rows where the maximum dominates, exclude it before log1p; its backward entry is
+    reconstructed from the other entries across all shards.
     """
     local_max = torch.full((rows.num_rows,), float("-inf"), dtype=local_values.dtype, device=local_values.device)
     local_max.scatter_reduce_(0, rows.local_rows, local_values.detach(), reduce="amax", include_self=True)
     safe_max = torch.where(rows.projected_rows, _tp_max(local_max, tp_group), 0.0)
 
-    shifted = local_values - safe_max[rows.local_rows]
+    candidate = torch.where(
+        local_values.detach() == safe_max[rows.local_rows], -rows.local_vocab, torch.iinfo(torch.long).min
+    )
+    winner = torch.full((rows.num_rows,), torch.iinfo(torch.long).min, device=local_values.device, dtype=torch.long)
+    winner.scatter_reduce_(0, rows.local_rows, candidate, reduce="amax", include_self=True)
+    winner = _tp_max(winner, tp_group)
+    anchor = -rows.local_vocab == winner[rows.local_rows]
+    peaked = torch.empty(rows.num_rows, dtype=torch.bool, device=local_values.device)
+    shifted = _ShiftSupportToMax.apply(local_values, rows.local_rows, anchor, safe_max, peaked, tp_group)
     local_exp = shifted.exp()
     sampled_member = rows.local_vocab == rows.sampled_for_row[rows.local_rows]
-    local_stats = [rows.row_sum(local_exp), rows.row_sum(torch.where(sampled_member, local_values, 0.0))]
+    local_stats = [
+        rows.row_sum(local_exp.masked_fill(anchor, 0.0)),
+        rows.row_sum(torch.where(anchor, local_exp, 0.0)),
+        rows.row_sum(torch.where(sampled_member, shifted, 0.0)),
+    ]
     if compute_entropy:
         weights = local_exp if entropy_requires_grad else local_exp.detach()
         local_stats.append(rows.row_sum(weights * (shifted if entropy_requires_grad else shifted.detach())))
     global_stats = _tp_sum(torch.stack(local_stats), tp_group)
-    denominator, sampled_score = global_stats[0], global_stats[1]
-    log_denominator = torch.where(rows.projected_rows, denominator, 1.0).log()
-    row_logprobs = torch.where(rows.projected_rows, sampled_score - safe_max - log_denominator, 0.0)
+    tail, top, sampled_score = global_stats[0], global_stats[1], global_stats[2]
+    # Exclude the maximum (top = exp(0) = 1) only where it dominates; on flatter rows top - 1 (exactly
+    # zero) keeps its gradient direct, since rebuilding it from the others would cancel.
+    torch.lt(tail.detach(), 1.0, out=peaked)
+    excess = tail + torch.where(peaked, 0.0, top - 1.0)
+    denominator = 1.0 + excess
+    log_denominator = torch.log1p(excess)
+    row_logprobs = torch.where(rows.projected_rows, sampled_score - log_denominator, 0.0)
 
     row_entropy = None
     if compute_entropy:
-        weighted_sum = global_stats[2] if entropy_requires_grad else global_stats[2].detach()
+        weighted_sum = global_stats[3] if entropy_requires_grad else global_stats[3].detach()
         safe_denominator = torch.where(
             rows.projected_rows, denominator if entropy_requires_grad else denominator.detach(), 1.0
         )
         row_entropy = torch.where(
-            rows.projected_rows, safe_denominator.log() - weighted_sum / safe_denominator, 0.0
+            rows.projected_rows,
+            (log_denominator if entropy_requires_grad else log_denominator.detach()) - weighted_sum / safe_denominator,
+            0.0,
         ).clamp_min(0.0)
     return _RowNormalizers(
         shifted=shifted, log_denominator=log_denominator, row_logprobs=row_logprobs, row_entropy=row_entropy

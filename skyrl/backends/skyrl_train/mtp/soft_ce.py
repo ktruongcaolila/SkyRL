@@ -8,8 +8,11 @@ from typing import Optional
 
 import torch
 import torch.distributed
-import torch.nn.functional as F
 
+from skyrl.backends.skyrl_train.utils.numerics import (
+    soft_cross_entropy,
+    soft_cross_entropy_and_grad,
+)
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 
 
@@ -95,66 +98,6 @@ def unpadded_vocab_shard_width(
     return max(0, min(vocab_shard_width, true_vocab_size - start))
 
 
-def _vocab_parallel_softmax(vocab_parallel_logits, group):
-    """Global softmax over a TP-sharded vocab dim. Allocates one full-vocab output (the ``- logits_max``
-    subtraction) and does the rest in place on it; the input is not mutated."""
-    logits_max = torch.amax(vocab_parallel_logits, dim=-1, keepdim=True)
-    torch.distributed.all_reduce(logits_max, op=torch.distributed.ReduceOp.MAX, group=group)
-    exp_logits = (vocab_parallel_logits - logits_max).exp_()  # new buffer, then in place
-    sum_exp = exp_logits.sum(dim=-1, keepdim=True)
-    torch.distributed.all_reduce(sum_exp, op=torch.distributed.ReduceOp.SUM, group=group)
-    return exp_logits.div_(sum_exp)
-
-
-def _vocab_parallel_log_softmax(vocab_parallel_logits, group):
-    """Global log-softmax over a TP-sharded vocab dim. Uses ``torch.logsumexp`` (a fused
-    ``[.,.,V]->[.,.,1]`` reduction) so it never materializes a full-vocab ``exp`` temporary -- multiple
-    GiB at a 248K vocab. Allocates one full-vocab output buffer; the input is not mutated."""
-    logits_max = torch.amax(vocab_parallel_logits, dim=-1, keepdim=True)
-    torch.distributed.all_reduce(logits_max, op=torch.distributed.ReduceOp.MAX, group=group)
-    shifted = vocab_parallel_logits - logits_max  # new buffer (input untouched); values now <= 0
-    # exp() of the *local* logsumexp recovers this shard's sum-of-exp, which reduces across TP.
-    local_sum_exp = torch.logsumexp(shifted, dim=-1, keepdim=True).exp_()
-    torch.distributed.all_reduce(local_sum_exp, op=torch.distributed.ReduceOp.SUM, group=group)
-    return shifted.sub_(local_sum_exp.log_())  # in place on the owned buffer -> log-softmax
-
-
-class _VocabParallelSoftCrossEntropy(torch.autograd.Function):
-    """Soft cross-entropy ``-sum_v softmax(teacher)_v * log_softmax(student)_v`` for vocab-(TP)-sharded
-    logits.
-
-    Memory-lean: the per-token CE is a single ``einsum`` (no full-vocab product tensor) and the student
-    log-prob buffer is reused in place as the backward softmax, so only two full-vocab tensors are kept
-    (vs ~6-8 naively -- several GiB at a 248K vocab). Forward all-reduces across the TP group so the
-    normalizers and the dot are over the global vocab; backward returns ``softmax(student) -
-    softmax(teacher)`` (teacher detached, no gradient).
-    """
-
-    @staticmethod
-    def forward(ctx, student_vp_logits, teacher_vp_logits, tp_group):
-        ctx.input_dtype = student_vp_logits.dtype
-        # Detached teacher target distribution (global softmax over the sharded vocab).
-        target_probs = _vocab_parallel_softmax(teacher_vp_logits.float(), tp_group)
-        # Student global log-probs; the same buffer is turned into softmax(student) in place below.
-        student_log_probs = _vocab_parallel_log_softmax(student_vp_logits.float(), tp_group)
-        # soft CE = -sum_v p_teacher_v * log q_student_v: dot over the local shard, then reduce.
-        per_token_loss = torch.einsum("...v,...v->...", target_probs, student_log_probs).neg_()
-        torch.distributed.all_reduce(per_token_loss, op=torch.distributed.ReduceOp.SUM, group=tp_group)
-        # exp_ in place: log_softmax(student) -> softmax(student) for the gradient (no new alloc).
-        student_probs = student_log_probs.exp_()
-        ctx.save_for_backward(student_probs, target_probs)
-        return per_token_loss.contiguous()
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        student_probs, target_probs = ctx.saved_tensors
-        # d(H(p, q))/d(student_logit_v) = softmax(student)_v - softmax(teacher)_v. Done in place on
-        # student_probs (a private buffer from forward, used nowhere else) to avoid allocating extra
-        # full-vocab temporaries during backward -- at a 248K vocab each would be multiple GiB.
-        grad_student = student_probs.sub_(target_probs).mul_(grad_output.unsqueeze(-1))
-        return grad_student.to(ctx.input_dtype), None, None
-
-
 def _masked_mean_or_global(per_token_loss, mask, global_normalization_factor):
     """Masked mean of a ``[batch, seq]`` per-token loss, using either the local token count or a
     provided global valid-token count as the denominator."""
@@ -226,13 +169,10 @@ def draft_soft_ce(
     """
     _assert_teacher_detached(teacher_logits)
     use_vp = vocab_parallel_group is not None and torch.distributed.get_world_size(vocab_parallel_group) > 1
+    group = vocab_parallel_group if use_vp else None
 
     def per_token(student, teacher):
-        if use_vp:
-            return _VocabParallelSoftCrossEntropy.apply(student, teacher, vocab_parallel_group)
-        teacher_probs = F.softmax(teacher.float(), dim=-1)
-        student_log_probs = F.log_softmax(student.float(), dim=-1)
-        return -(teacher_probs * student_log_probs).sum(dim=-1)
+        return soft_cross_entropy(student, teacher, group)
 
     if chunk_size is not None and student_logits.shape[1] > chunk_size:
         return _chunked_masked_loss(
@@ -255,13 +195,6 @@ class _VocabParallelTopkSoftCE(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, student_logits, teacher_logits, k, group, roll_shift):
-        ws = torch.distributed.get_world_size(group) if group is not None else 1
-
-        def ar(t, op):
-            if ws > 1:
-                torch.distributed.all_reduce(t, op=op, group=group)
-            return t
-
         k_eff = min(int(k), teacher_logits.shape[-1])
         # Teacher's local top-k (teacher is detached). When roll_shift != 0, teacher_logits is the
         # UN-rolled policy logits: position t's draft target is the policy distribution at t+roll_shift,
@@ -276,37 +209,20 @@ class _VocabParallelTopkSoftCE(torch.autograd.Function):
         # student at position t, teacher's top-k indices for position t (already rolled).
         s_vals = student_logits.gather(-1, t_idx).float()
 
-        # Stable-softmax shift = global max over the union (across the TP group).
-        t_max = ar(t_vals.max(dim=-1, keepdim=True).values.clone(), torch.distributed.ReduceOp.MAX)
-        s_max = ar(s_vals.max(dim=-1, keepdim=True).values.clone(), torch.distributed.ReduceOp.MAX)
-
-        # Teacher probs over the union (denominator summed across the group).
-        t_exp = (t_vals - t_max).exp()
-        t_denom = ar(t_exp.sum(dim=-1, keepdim=True), torch.distributed.ReduceOp.SUM)
-        t_p = t_exp / t_denom
-
-        # Student probs / log-probs over the union (denominator summed across the group).
-        s_exp = (s_vals - s_max).exp()
-        s_denom = ar(s_exp.sum(dim=-1, keepdim=True), torch.distributed.ReduceOp.SUM)
-        q_s = s_exp / s_denom
-        s_logp = (s_vals - s_max) - s_denom.log()
-
-        # Per-rank partial CE summed across the group -> soft CE over the global union.
-        per_token_loss = ar(-(t_p * s_logp).sum(dim=-1), torch.distributed.ReduceOp.SUM)
-
-        ctx.save_for_backward(q_s, t_p, t_idx)
+        per_token_loss, grad, grad_scale = soft_cross_entropy_and_grad(s_vals, t_vals, group)
+        ctx.save_for_backward(grad, grad_scale, t_idx)
         ctx.vocab_size = student_logits.shape[-1]
         ctx.input_dtype = student_logits.dtype
         return per_token_loss
 
     @staticmethod
     def backward(ctx, grad_output):
-        q_s, t_p, t_idx = ctx.saved_tensors
+        grad, grad_scale, t_idx = ctx.saved_tensors
         # d(H(p,q))/d(student_logit_v) = softmax(student)_v - softmax(teacher)_v, over the union; zero
         # elsewhere. Scatter the k per-token grads back to this rank's own vocab columns. The full-vocab
         # buffer is allocated directly in the input dtype (the only fp32->input cast is the tiny [.., k]
         # grad); an fp32 buffer here would double the largest transient of the whole loss.
-        grad_topk = (q_s - t_p) * grad_output.unsqueeze(-1)
+        grad_topk = grad * (grad_scale * grad_output.unsqueeze(-1))
         grad_student = torch.zeros(*t_idx.shape[:-1], ctx.vocab_size, dtype=ctx.input_dtype, device=grad_topk.device)
         grad_student.scatter_(-1, t_idx, grad_topk.to(ctx.input_dtype))
         return grad_student, None, None, None, None

@@ -14,13 +14,39 @@ from skyrl.backends.skyrl_train.mtp.soft_ce import (
 )
 
 
+@pytest.mark.parametrize("topk", [None, 2, 3])
+@pytest.mark.parametrize("gap", [0.0, 1e-7, 1e-10])
+def test_draft_soft_ce_preserves_near_agreement_gradients(topk, gap):
+    from skyrl.backends.skyrl_train.mtp.soft_ce import draft_soft_ce_topk
+
+    teacher = torch.tensor([[[-1.0, 0.0, 1.0]]])
+    student = torch.tensor([[[-1.0, gap, 1.0]]], requires_grad=True)
+    mask = torch.ones(1, 1)
+    if topk is None:
+        loss = draft_soft_ce(student, teacher, mask, chunk_size=1)
+        indices = torch.arange(3).reshape(1, 1, 3)
+    else:
+        loss = draft_soft_ce_topk(student, teacher, mask, k=topk)
+        indices = teacher.topk(topk, dim=-1).indices
+    loss.backward()
+    selected_student = student.detach().double().gather(-1, indices)
+    selected_teacher = teacher.double().gather(-1, indices)
+    expected = torch.zeros_like(student, dtype=torch.float64).scatter(
+        -1, indices, selected_student.softmax(-1) - selected_teacher.softmax(-1)
+    )
+    if gap == 0:
+        assert torch.equal(student.grad, torch.zeros_like(student))
+    else:
+        torch.testing.assert_close(student.grad.double(), expected, rtol=2e-5, atol=1e-16)
+
+
 def test_vocab_parallel_soft_ce_matches_reference(monkeypatch):
-    # The memory-lean _VocabParallelSoftCrossEntropy (NeMo-RL-style einsum + in-place softmax) must
-    # match the plain full-vocab soft CE in both forward and gradient. We stub the TP all-reduce to a
-    # no-op so a single shard behaves like the full (un-sharded) vocab, exercising the kernel on CPU.
+    # The vocab-parallel soft CE must match the plain full-vocab soft CE in both forward and gradient.
+    # We stub the TP all-reduce to a no-op so a single shard behaves like the full (un-sharded) vocab,
+    # exercising the distributed form on CPU.
     import torch.distributed as dist
 
-    from skyrl.backends.skyrl_train.mtp.soft_ce import _VocabParallelSoftCrossEntropy
+    from skyrl.backends.skyrl_train.utils.numerics import soft_cross_entropy
 
     monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t)
 
@@ -29,7 +55,7 @@ def test_vocab_parallel_soft_ce_matches_reference(monkeypatch):
     teacher = torch.randn(2, 4, 7)
     g_out = torch.randn(2, 4)
 
-    loss = _VocabParallelSoftCrossEntropy.apply(student, teacher, object())
+    loss = soft_cross_entropy(student, teacher, object())
     loss.backward(g_out)
     got_loss, got_grad = loss.detach(), student.grad.detach()
 
@@ -45,13 +71,13 @@ def test_vocab_parallel_soft_ce_preserves_input_dtype(monkeypatch):
     # Backward must return a grad in the student logits' original dtype (e.g. bf16), not fp32.
     import torch.distributed as dist
 
-    from skyrl.backends.skyrl_train.mtp.soft_ce import _VocabParallelSoftCrossEntropy
+    from skyrl.backends.skyrl_train.utils.numerics import soft_cross_entropy
 
     monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t)
 
     student = torch.randn(1, 3, 5, dtype=torch.bfloat16, requires_grad=True)
     teacher = torch.randn(1, 3, 5, dtype=torch.bfloat16)
-    _VocabParallelSoftCrossEntropy.apply(student, teacher, object()).sum().backward()
+    soft_cross_entropy(student, teacher, object()).sum().backward()
     assert student.grad.dtype == torch.bfloat16
 
 

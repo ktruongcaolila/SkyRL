@@ -796,7 +796,7 @@ def _benchmark_narrow_dlogits_tail(
     target_mask = (target_1d < vocab_start) | (target_1d >= vocab_end)
     labels = (target_1d - vocab_start) + rank * weight_2d.shape[0]
     labels = torch.where(target_mask, _OOV_LABEL_SENTINEL, labels).to(torch.int64).contiguous()
-    _, _, maximum, accumulate, entropy_b = efficient_entropy_forward(
+    logprobs, _, maximum, log_normalizer, entropy_b = efficient_entropy_forward(
         hidden_2d,
         weight_2d,
         labels,
@@ -816,7 +816,8 @@ def _benchmark_narrow_dlogits_tail(
             weight_2d,
             labels,
             maximum,
-            accumulate,
+            log_normalizer,
+            logprobs,
             entropy_b,
             False,
             1.0,
@@ -1219,7 +1220,7 @@ def _entropy_specialization_call(
     *,
     compute_entropy: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    logprobs, _entropy, maximum, accumulate, entropy_b = module.efficient_entropy_forward(
+    logprobs, _entropy, maximum, log_normalizer, entropy_b = module.efficient_entropy_forward(
         hidden,
         weight,
         labels,
@@ -1235,7 +1236,8 @@ def _entropy_specialization_call(
         weight,
         labels,
         maximum,
-        accumulate,
+        log_normalizer,
+        logprobs,
         entropy_b,
         dist_process_group=tp_group,
         active_mask=active_mask,

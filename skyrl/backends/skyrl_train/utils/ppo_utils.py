@@ -30,6 +30,7 @@ from loguru import logger
 from skyrl.backends.skyrl_train.utils.loss_normalization import (
     MinibatchLossNormalization,
 )
+from skyrl.backends.skyrl_train.utils.numerics import expm1_minus_x
 from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
     DPPOTrustRegion,
     DPPOType,
@@ -123,8 +124,7 @@ def compute_approx_kl(
         kl = log_probs_base - log_probs
         # For numerical stability
         kl = torch.clamp(kl, min=-20, max=20)
-        ratio = torch.exp(kl)
-        kld = (ratio - kl - 1).contiguous()
+        kld = expm1_minus_x(kl).contiguous()
         kld = torch.clamp(kld, min=-10, max=10)
     else:
         raise ValueError(f"Invalid KL estimator type: {kl_estimator_type}")
