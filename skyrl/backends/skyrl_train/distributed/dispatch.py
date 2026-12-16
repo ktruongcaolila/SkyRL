@@ -14,6 +14,7 @@ from skyrl.backends.skyrl_train.training_batch import (
     TrainingOutputBatch,
     pad_training_input_batch,
 )
+from skyrl.backends.skyrl_train.utils.numerics import LOGPROB_DTYPE
 
 
 class OrderedRefs(List[ObjectRef]):
@@ -430,7 +431,7 @@ def loss_fn_outputs_to_tensor(
     outputs: List[Dict[str, Any]],
     key: str = "logprobs",
     pad_value: float = 0.0,
-    dtype=torch.float32,
+    dtype: torch.dtype | None = None,
     device=None,
 ) -> torch.Tensor:
     """Re-stack per-sample loss_fn_outputs into a right-padded ``[B, T_max]`` tensor.
@@ -440,11 +441,14 @@ def loss_fn_outputs_to_tensor(
         key: Field to extract from each dict (e.g. ``"logprobs"`` for policy/ref,
             ``"values"`` for critic).
         pad_value: Padding value for right-padding shorter sequences.
-        dtype: Target dtype for the output tensor.
+        dtype: Target dtype for the output tensor. Defaults to fp64 for ``"logprobs"``, which the
+            log-prob producers emit (see ``numerics.selected_log_softmax``), and fp32 otherwise.
         device: Optional target device.
 
     Returns:
         ``torch.Tensor[B, T_max]`` right-padded with ``pad_value``.
     """
+    if dtype is None:
+        dtype = LOGPROB_DTYPE if key == "logprobs" else torch.float32
     seqs = [torch.tensor(o[key], dtype=dtype, device=device) for o in outputs]
     return torch.nn.utils.rnn.pad_sequence(seqs, batch_first=True, padding_value=pad_value)

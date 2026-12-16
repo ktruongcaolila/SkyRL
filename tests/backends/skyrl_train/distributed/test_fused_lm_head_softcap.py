@@ -115,7 +115,8 @@ def test_fused_logprob_matches_autograd(tp_group, softcap, temperature, chunk_si
     loss = (lp * seed).sum() + ((entropy * entropy_seed).sum() if with_entropy_grad else 0.0)
     loss.backward()
 
-    torch.testing.assert_close(lp, ref_lp.detach(), rtol=1e-4, atol=1e-5)
+    assert lp.dtype == torch.float64  # numerics.selected_log_softmax
+    torch.testing.assert_close(lp.float(), ref_lp.detach(), rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(entropy, ref_entropy.detach(), rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(h.grad, h_ref.grad, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(w.grad, w_ref.grad, rtol=1e-4, atol=1e-5)
@@ -152,4 +153,4 @@ def test_triton_backends_fall_back_to_torch_with_softcap(tp_group, backend):
     expected, _ = _reference(hidden, weight, target, 3.0, 0.7)
     if active_mask is not None:
         expected = expected.masked_fill(~active_mask, 0.0)
-    torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(got.float(), expected, rtol=1e-4, atol=1e-5)

@@ -75,6 +75,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from skyrl.backends.skyrl_train.utils.numerics import LOGPROB_DTYPE
+
 # Local replacements for verl.utils.device.
 is_cuda_available = torch.cuda.is_available()
 
@@ -753,6 +755,7 @@ def efficient_entropy_forward(
 ) -> tuple:
     """Return logprobs, entropy, maximum, log-normalizer, and mean shifted logit.
 
+    The log-probs are fp64 (see ``numerics.selected_log_softmax``); the other outputs are fp32.
     ``compute_entropy=False`` skips the entropy outputs and their work.
     """
     assert hidden.is_cuda and weight.is_cuda and labels.is_cuda
@@ -960,6 +963,11 @@ def efficient_entropy_forward(
             COMPUTE_ENTROPY=compute_entropy,
         )
 
+    # The epilogues round z_a - max - log_normalizer to fp32 at |log p|. Finish it in fp64 from the
+    # same terms (numerics.selected_log_softmax); ``_logprobs`` holds the TP-summed target logit.
+    logprobs = _logprobs.to(LOGPROB_DTYPE).sub_(maximum.to(LOGPROB_DTYPE)).sub_(log_normalizer.to(LOGPROB_DTYPE))
+    if has_active_mask:
+        logprobs.masked_fill_(~active_mask.to(torch.bool), 0.0)
     return (logprobs, entropy, maximum, log_normalizer, entropy_b)
 
 
@@ -1210,6 +1218,8 @@ def efficient_entropy_backward(
     d_weight = torch.empty_like(weight, dtype=grad_dtype) if compute_weight_grad else None
     assert maximum.shape == labels.shape == acc.shape
     assert selected_logprobs.shape == labels.shape and selected_logprobs.is_contiguous()
+    # The forward's log-probs are fp64; the kernels read them per row in fp32.
+    selected_logprobs = selected_logprobs.to(torch.float32)
     assert maximum.is_contiguous() and acc.is_contiguous()
     if compute_entropy:
         assert entropy_b is not None and entropy_b.shape == labels.shape and entropy_b.is_contiguous()
@@ -1334,7 +1344,7 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
 
     Uses the same ``apply`` signature and grad contract as
     ``FusedLinearChunkedDistributedLogprob``. Targets are already shifted by the
-    caller; outputs are TP-combined fp32 ``[B, S]`` log-probs.
+    caller; outputs are TP-combined fp64 ``[B, S]`` log-probs.
 
     SkyRL re-keys shard-local targets into verl's ``rank * local_vocab`` frame.
     Targets outside this shard get a sentinel that matches no column. Fully OOV
@@ -1417,7 +1427,7 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
             compute_entropy=compute_entropy,
         )
         assert (_entropy_b is not None) == compute_entropy
-        log_probs = logprobs_flat.reshape(B, S).to(torch.float32)
+        log_probs = logprobs_flat.reshape(B, S)
         # Fully-OOV targets have no label-logit contribution, so verl returns
         # LSE; match the stock path by forcing those log-probs to 0.
         owned_here = (~target_mask).to(torch.int32)

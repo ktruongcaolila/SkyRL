@@ -26,7 +26,12 @@ import torch
 import torch.distributed as dist
 
 from skyrl.backends.skyrl_train.distributed.megatron.active_spans import ActiveSpans
-from skyrl.backends.skyrl_train.utils.numerics import expm1, log_softmax
+from skyrl.backends.skyrl_train.utils.numerics import (
+    expm1,
+    log_softmax,
+    log_softmax_parts,
+    selected_log_softmax,
+)
 from skyrl.backends.skyrl_train.utils.packed_tensor import lengths_from_offsets
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
 
@@ -51,6 +56,14 @@ def _compute_distributed_log_softmax(
     return log_softmax(vocab_parallel_logits, group)
 
 
+@torch.no_grad()
+def _distributed_log_softmax_parts(
+    vocab_parallel_logits: torch.Tensor, group: torch.distributed.ProcessGroup
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(logits - max, max, log_normalizer)`` over the full vocabulary; see :func:`log_softmax_parts`."""
+    return log_softmax_parts(vocab_parallel_logits, group)
+
+
 class DistributedLogprob(torch.autograd.Function):
     """Custom autograd function for computing log probabilities in a distributed setting.
 
@@ -72,10 +85,13 @@ class DistributedLogprob(torch.autograd.Function):
         masked_target = target - vocab_start_index
         masked_target[target_mask] = 0
 
-        vocab_log_probs = _compute_distributed_log_softmax(vocab_parallel_logits, group=group)
-
-        log_probs = torch.gather(vocab_log_probs, -1, masked_target.unsqueeze(-1)).squeeze(-1)
+        shifted, maximum, log_normalizer = _distributed_log_softmax_parts(vocab_parallel_logits, group=group)
+        # fp64 selected log-probs; the shard that owns no target contributes an exact 0 to the sum.
+        log_probs = selected_log_softmax(
+            vocab_parallel_logits, masked_target.unsqueeze(-1), maximum, log_normalizer
+        ).squeeze(-1)
         log_probs[target_mask] = 0.0
+        vocab_log_probs = shifted.sub_(log_normalizer)
 
         torch.distributed.all_reduce(
             log_probs,
@@ -84,8 +100,10 @@ class DistributedLogprob(torch.autograd.Function):
         )
 
         if not inference_only:
-            # only save for backward when we have inference only=False
-            ctx.save_for_backward(vocab_log_probs.exp_(), log_probs, target_mask, masked_target)
+            # only save for backward when we have inference only=False. The backward uses this shard's
+            # fp32 selected log-prob, as ChunkedDistributedLogprob recomputes it, so the two match exactly.
+            selected_log_probs = vocab_log_probs.gather(-1, masked_target.unsqueeze(-1)).squeeze(-1)
+            ctx.save_for_backward(vocab_log_probs.exp_(), selected_log_probs, target_mask, masked_target)
 
         return log_probs
 
@@ -107,7 +125,8 @@ class DistributedLogprob(torch.autograd.Function):
                 -expm1(selected_log_probs),
             ).unsqueeze(-1),
         )
-        grad_input.mul_(grad_output.unsqueeze(-1))
+        # grad_output is fp64 (fp64 log-probs); cast the per-row scalar so the vocabulary math stays fp32.
+        grad_input.mul_(grad_output.to(grad_input.dtype).unsqueeze(-1))
         return grad_input, None, None, None, None, None, None
 
 
@@ -148,12 +167,11 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
 
             logits = vocab_parallel_logits[:, chunk_start:chunk_end, :]
 
-            log_probs = _compute_distributed_log_softmax(
-                logits,
-                group=tp_group,
-            )
-
-            log_probs = torch.gather(log_probs, -1, masked_target[:, chunk_start:chunk_end].unsqueeze(-1)).squeeze(-1)
+            # Drop the shifted chunk at once so the next chunk's does not coexist with it.
+            maximum, log_normalizer = _distributed_log_softmax_parts(logits, group=tp_group)[1:]
+            log_probs = selected_log_softmax(
+                logits, masked_target[:, chunk_start:chunk_end].unsqueeze(-1), maximum, log_normalizer
+            ).squeeze(-1)
             log_probs[target_mask[:, chunk_start:chunk_end]] = 0.0
 
             torch.distributed.all_reduce(
@@ -218,7 +236,9 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             # This preserves small target gradients without a vocabulary-sized one-hot.
             chunk_target_mask = target_mask[:, chunk_start:chunk_end]
             chunk_masked_target = masked_target[:, chunk_start:chunk_end]
-            chunk_grad_output = grad_output[:, chunk_start:chunk_end]
+            # grad_output is fp64 (fp64 log-probs); fp32 per-row scalars keep the vocabulary math fp32
+            # and match DistributedLogprob's backward bit for bit.
+            chunk_grad_output = grad_output[:, chunk_start:chunk_end].to(softmax_output.dtype)
 
             row = torch.arange(batch_size, device=softmax_output.device).view(-1, 1).expand(-1, chunk_len).reshape(-1)
             col = torch.arange(chunk_len, device=softmax_output.device).expand(batch_size, -1).reshape(-1)
@@ -233,7 +253,7 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             chunk_grad_input.mul_(chunk_grad_output.unsqueeze(-1))
 
             grad_output_selected = (-expm1(selected_log_probs) * chunk_grad_output).masked_select(valid_mask)
-            chunk_grad_input.view(-1).scatter_(0, flat_chosen, grad_output_selected)
+            chunk_grad_input.view(-1).scatter_(0, flat_chosen, grad_output_selected.to(chunk_grad_input.dtype))
 
             # Write this chunk into its non-overlapping sequence slice.
             grad_input[:, chunk_start:chunk_end, :] = chunk_grad_input
@@ -329,18 +349,20 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             logits = torch.matmul(hidden[:, chunk_start:chunk_end, :].to(weight.dtype), weight.t())
             logits, _ = _capped_chunk_logits(logits, softcap, temperature)
 
-            distributed_log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
+            shifted, maximum, log_normalizer = _distributed_log_softmax_parts(logits, group=tp_group)
+            selected_log_probs = selected_log_softmax(
+                logits, masked_target[:, chunk_start:chunk_end].unsqueeze(-1), maximum, log_normalizer
+            ).squeeze(-1)
             del logits
             if compute_entropy:
+                distributed_log_probs = shifted.sub_(log_normalizer)
                 entropy = -distributed_log_probs.exp().mul_(distributed_log_probs).sum(dim=-1)
                 torch.distributed.all_reduce(entropy, group=tp_group)
                 all_entropy.append(entropy)
-            selected_log_probs = torch.gather(
-                distributed_log_probs, -1, masked_target[:, chunk_start:chunk_end].unsqueeze(-1)
-            ).squeeze(-1)
+                del distributed_log_probs
+            del shifted
             selected_log_probs[target_mask[:, chunk_start:chunk_end]] = 0.0
             all_log_probs.append(selected_log_probs)
-            del distributed_log_probs
 
         # Defer the cross-TP combine to a single all_reduce over the full [B, S]
         # log-prob tensor instead of one per chunk. Each rank holds the log-prob
@@ -429,7 +451,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             chunk_target_mask = target_mask[:, chunk_start:chunk_end]
             chunk_masked_target = masked_target[:, chunk_start:chunk_end]
             chunk_grad_output = (
-                grad_output[:, chunk_start:chunk_end]
+                grad_output[:, chunk_start:chunk_end].to(softmax_output.dtype)
                 if grad_output is not None
                 else torch.zeros_like(softmax_output[..., 0])
             )
@@ -449,7 +471,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             grad_logits = softmax_output.neg_()
             grad_logits.mul_(chunk_grad_output.unsqueeze(-1))
             grad_output_selected = (-expm1(selected_log_probs) * chunk_grad_output).masked_select(valid_mask)
-            grad_logits.view(-1).scatter_(0, flat_chosen, grad_output_selected)
+            grad_logits.view(-1).scatter_(0, flat_chosen, grad_output_selected.to(grad_logits.dtype))
             if entropy_grad_needed:
                 grad_logits.add_(distributed_log_probs)
             if tanh is not None:

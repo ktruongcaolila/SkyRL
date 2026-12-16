@@ -54,7 +54,7 @@ def test_logprobs_from_logits_keeps_cpu_logits_off_the_triton_kernel(monkeypatch
 
     actual = logprobs_from_logits(logits, labels)
 
-    expected = torch.log_softmax(logits, dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    expected = torch.log_softmax(logits.double(), dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     torch.testing.assert_close(actual, expected)
 
 
@@ -62,7 +62,7 @@ def test_logprobs_ignored_label_on_cpu():
     logits = torch.tensor([[[float("nan"), float("nan")], [1.0, 1.0]]], requires_grad=True)
     logprobs = logprobs_from_logits(logits, torch.tensor([[-100, 1]]))
     logprobs.sum().backward()
-    torch.testing.assert_close(logprobs, torch.tensor([[0.0, -math.log(2)]]))
+    torch.testing.assert_close(logprobs, torch.tensor([[0.0, -math.log(2)]], dtype=torch.float64))
     torch.testing.assert_close(logits.grad, torch.tensor([[[0.0, 0.0], [-0.5, 0.5]]]))
 
 

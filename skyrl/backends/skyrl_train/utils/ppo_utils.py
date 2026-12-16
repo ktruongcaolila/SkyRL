@@ -106,6 +106,10 @@ def compute_approx_kl(
     Compute the approximate KL divergence between two distributions.
     Schulman blog: http://joschu.net/blog/kl-approx.html
 
+    Every estimator starts from the sampled log-ratio ``log_probs - log_probs_base``. Pass the
+    trainer's fp64 log-probs: rounding each to fp32 adds up to half an ulp of ``|log p|`` to the
+    log-ratio, which can erase a small one before any estimator sees it (arXiv 2611.18511, issue 1).
+
     Args:
         log_probs: Log probabilities of the new distribution.
         log_probs_base: Log probabilities of the base distribution.
