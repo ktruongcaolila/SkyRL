@@ -6,6 +6,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.active_spans import (
     _coalesced_active_spans,
     build_active_mask,
     build_packed_active_metadata,
+    build_row_active_metadata,
     build_unpacked_active_metadata,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
@@ -18,6 +19,18 @@ def test_coalesces_only_gaps_up_to_fixed_limit() -> None:
     active[268] = True  # 129 inactive rows after the second run.
 
     assert _coalesced_active_spans(active) == ((0, 139), (268, 269))
+
+
+def test_row_metadata_keeps_a_row_masks_nonzero_rows_and_coalesces_like_the_policys() -> None:
+    # A [batch, seq] float loss mask already in the LM head's row layout, as the MTP draft loss builds per depth.
+    mask = torch.zeros((2, 300))
+    mask[0, 5:10] = 1.0
+    mask[0, 100:120] = 0.5  # 90 inactive rows after the first run: coalesced
+    mask[1, 0:3] = 1.0  # rows 300-302, 180 inactive rows after the second run: a new span
+    metadata = build_row_active_metadata(mask)
+    assert metadata.active_mask.dtype == torch.bool and torch.equal(metadata.active_mask, mask > 0)
+    assert metadata.active_spans == ((5, 120), (300, 303))
+    assert build_row_active_metadata(torch.zeros((1, 7))).active_spans == ()
 
 
 def test_active_mask_matches_prediction_rows() -> None:

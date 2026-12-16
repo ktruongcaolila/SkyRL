@@ -46,8 +46,10 @@ from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
 from skyrl.backends.skyrl_train.mtp.adapter import project_mtp_hidden_to_logits
 from skyrl.backends.skyrl_train.mtp.draft_loss import (
     combine_depth_losses,
+    distribution_valid_mask,
     mtp_draft_token_counts,
     mtp_hard_label_depth_losses,
+    segment_real_lengths,
 )
 from skyrl.backends.skyrl_train.mtp.hidden_capture import (
     maybe_capture_mtp_hidden,
@@ -57,7 +59,9 @@ from skyrl.backends.skyrl_train.mtp.hidden_capture import (
 from skyrl.backends.skyrl_train.mtp.soft_ce import (
     build_teacher_logits,
     draft_soft_ce,
+    draft_soft_ce_fused,
     draft_soft_ce_topk,
+    rolled_draft_teacher_entropy,
     shift_mask_for_mtp,
     unpadded_vocab_shard_width,
 )
@@ -289,8 +293,7 @@ class MegatronModelWrapper:
                 f"packed sample; got {model_cls}. Set trainer.remove_microbatch_padding=false."
             )
         # CP needs packing (validate_megatron_cfg), so the check above also limits VLM CP to models that
-        # apply the CP split themselves (shard_for_cp=False below relies on it). validate_megatron_cfg also
-        # refuses the distribution MTP loss with CP.
+        # apply the CP split themselves (shard_for_cp=False below relies on it).
         assert (
             mpu.get_tensor_model_parallel_world_size() == 1 or self.cfg.policy.sequence_parallel_size == 1
         ), "VLM + sequence parallelism unsupported"
@@ -570,9 +573,15 @@ class MegatronModelWrapper:
         mtp_loss_chunk_size = mcfg.mtp_loss_chunk_size
         mtp_loss_topk = mcfg.mtp_loss_topk
         # "hard_label": cross-entropy on the generated tokens through the packed / CP / fused-LM-head log-prob
-        # path, so it runs under CP, PP and the fused LM head; "distribution" needs the full main logits.
-        # validate_megatron_cfg enforces each loss type's limits before model load.
+        # path; "distribution": soft CE against the policy's own distribution. Both run under CP, PP and the fused
+        # LM head.
         mtp_hard_label = mtp_enabled and mcfg.mtp_loss_type == MTPLossType.HARD_LABEL
+        if mtp_enabled and not mtp_hard_label and self._fused_lm_head and self._logit_softcap:
+            # The fused soft-target kernel scores hidden @ weight without the model's final logit softcap.
+            raise ValueError(
+                "The fused-LM-head MTP distribution draft loss does not apply a final logit softcap. Set "
+                "trainer.fused_lm_head_logprob=false or trainer.mtp.loss_type='hard_label'."
+            )
         # The hard-label draft loss is a token mean over the step's scored action tokens (every microbatch and DP
         # rank; one call is one optimizer step), as the policy loss's reduction is: each microbatch scores its share
         # against these per-depth counts. The distribution loss uses the step normalization (num_mtp_tokens).
@@ -619,7 +628,7 @@ class MegatronModelWrapper:
             else None
         )
 
-        def loss_func(logits, *, loss_inputs: LossInputs, state: dict):
+        def loss_func(logits, *, loss_inputs: LossInputs, state: dict, packed_seq_params=None):
             packed_targets = loss_inputs.packed_targets
             num_actions = loss_inputs.num_actions
             old_action_log_probs = loss_inputs.old_action_log_probs
@@ -821,7 +830,7 @@ class MegatronModelWrapper:
             # top-k when mtp_loss_topk is set). Each depth's masked sum is normalized over the whole optimizer
             # step: hard-label by the step's scored action tokens (mtp_draft_token_counts), distribution by
             # normalization.num_mtp_tokens, like entropy.
-            draft_loss = depth_losses = None
+            draft_loss, draft_metrics = None, {}
             if mtp_hard_label:
                 # forward_step stores the heads' hidden states for the fused LM head, their logits otherwise.
                 student_outputs = state.pop(
@@ -851,78 +860,130 @@ class MegatronModelWrapper:
                     softcap=self._logit_softcap,
                 )
                 draft_loss = combine_depth_losses(depth_losses, self.cfg.mtp.depth_loss_gamma)
+                draft_metrics = _mtp_depth_metrics(depth_losses)
                 student_outputs = None
             elif mtp_enabled:
-                student_logits_list = state.get(_MTP_STUDENT_LOGITS_KEY)
-                assert student_logits_list, (
-                    "MTP training is on but loss_func got no MTP head logits for the distribution draft loss: "
+                # The fused LM head hands over hidden states, the heads' and (as ``logits``) the policy's: its op scores
+                # them through the detached output weight, the policy's as the soft target. Otherwise logits.
+                fused = self._fused_lm_head
+                student_outputs = state.pop(_MTP_STUDENT_HIDDEN_KEY if fused else _MTP_STUDENT_LOGITS_KEY, None)
+                assert student_outputs, (
+                    "MTP training is on but loss_func got no MTP head outputs for the distribution draft loss: "
                     f"{_MTP_OUTPUTS_MISSING}."
                 )
-                # Under THD sample packing the teacher (logits) and student logits are packed
-                # ([1, T, vocab]); use the matching packed real-token mask + segment boundaries so the
-                # MTP roll/mask respect sub-sequence boundaries (see shift_mask_for_mtp). Otherwise the
-                # [batch, seq] attention mask aligns with the de-padded logits.
+                cp_group, cp_size = mpu.get_context_parallel_group(), mpu.get_context_parallel_world_size()
+                # Under THD sample packing the teacher and student outputs are packed ([1, T / CP, X]); mask them
+                # with the packed real-token mask, per segment from the real lengths (distribution_valid_mask), on
+                # this CP rank's shard. Otherwise the [batch, seq] attention mask aligns with the de-padded outputs.
                 packed = loss_inputs.packed
                 draft_mask = (
                     loss_inputs.mtp_packed_mask
                     if packed
                     else loss_inputs.attention_mask & loss_inputs.real_sample_mask.to(torch.bool)[:, None]
-                ).to(logits.dtype)
-                mtp_cu_seqlens = loss_inputs.cu_seqlens_padded if packed else None
-                vocab_size_tp = logits.shape[-1]
-                # Undo the in-place temperature scaling so the teacher is the true policy distribution.
-                # Detached: both draft-loss paths below require a detached teacher.
-                teacher_src = (logits if temperature == 1.0 else logits * temperature).detach()
+                ).to(torch.float32)
+                if packed:
+                    segment_lengths = segment_real_lengths(loss_inputs.attention_mask, loss_inputs.sub_seq_lengths)
+                weight = state["lm_head_weight"].detach() if fused else None
+                vocab_size_tp = int(weight.shape[0]) if fused else logits.shape[-1]
+                # Undo the in-place temperature scaling (the fused path's hidden states have none) so the teacher
+                # is the true policy distribution. Detached: the draft losses require a detached teacher.
+                teacher_src = (logits if fused or temperature == 1.0 else logits * temperature).detach()
                 # Megatron may pad the vocab to divide across TP; padded rows are never trained, so slice
                 # this rank's shard to its true width to keep them out of the teacher (a view; autograd
                 # zero-fills the tail).
                 true_shard_width = unpadded_vocab_shard_width(
                     getattr(model_config, "vocab_size", None), vocab_size_tp, tp_rank
                 )
-                if true_shard_width != vocab_size_tp:
+                if fused:
+                    weight = weight[:true_shard_width]
+                elif true_shard_width != vocab_size_tp:
                     teacher_src = teacher_src[..., :true_shard_width]
 
-                per_layer_losses = []
-                for layer_idx, student_logits in enumerate(student_logits_list):
-                    if true_shard_width != vocab_size_tp:
-                        student_logits = student_logits[..., :true_shard_width]
-                    layer_mask = shift_mask_for_mtp(draft_mask, layer_idx, cu_seqlens=mtp_cu_seqlens)
+                per_layer_losses, kls = [], []
+                # The unfused full-vocab loss logs its KL part, the soft CE minus the teacher's entropy. Every depth's
+                # teacher is teacher_src rolled, so its per-token entropy is teacher_src's, rolled the same way: one
+                # full-vocab pass for all depths (rolled_draft_teacher_entropy).
+                teacher_entropy = None
+                if not fused and not mtp_loss_topk:
+                    with torch.no_grad():
+                        teacher_entropy = vocab_parallel_entropy(teacher_src, chunk_size=mtp_loss_chunk_size)
+                for layer_idx, student in enumerate(student_outputs):
+                    if not fused and true_shard_width != vocab_size_tp:
+                        student = student[..., :true_shard_width]
+                    # The positions whose teacher, layer_idx + 1 tokens on, is a real token of the same row or
+                    # packed segment (see build_teacher_logits).
+                    if packed:
+                        layer_mask = draft_mask * distribution_valid_mask(
+                            segment_lengths,
+                            layer_idx,
+                            loss_inputs.cu_seqlens_padded,
+                            cp_size,
+                            mpu.get_context_parallel_rank(),
+                        ).to(device=draft_mask.device, dtype=draft_mask.dtype)
+                    else:
+                        layer_mask = shift_mask_for_mtp(draft_mask, layer_idx)
+                    layer_mask = layer_mask.to(device=student.device)
                     num_layer_tokens = torch.tensor(
                         normalization.num_mtp_tokens(layer_idx + 1), dtype=torch.float32, device=layer_mask.device
                     )
-                    if mtp_loss_topk:
-                        # Top-k draft loss: O(seq*k) memory, no full-vocab softmax. Pass the un-rolled
-                        # policy logits + roll_shift so top-k runs on them directly and only the small
-                        # [B, S, k] result is rolled (avoids a full rolled-teacher copy).
+                    norm = dict(global_normalization_factor=num_layer_tokens, vocab_parallel_group=tp_grp)
+                    if mtp_loss_topk and not fused:
+                        # Top-k draft loss: O(seq*k) memory, no full-vocab softmax. At CP=1 top-k runs on the
+                        # un-rolled policy logits and only the small [B, S, k] result is rolled, by the teacher's
+                        # offset layer_idx + 1. Under CP that local roll would miss the positions held by other ranks,
+                        # so roll_shift is 0 and build_teacher_logits rolls the teacher across the CP group first.
+                        roll_shift = layer_idx + 1 if cp_size == 1 else 0
+                        teacher = (
+                            teacher_src
+                            if roll_shift
+                            else build_teacher_logits(teacher_src, layer_idx, packed_seq_params, cp_group)
+                        )
                         per_layer_losses.append(
                             draft_soft_ce_topk(
-                                student_logits,
-                                teacher_src,
-                                layer_mask,
-                                k=mtp_loss_topk,
-                                vocab_parallel_group=tp_grp,
-                                roll_shift=layer_idx + 1,
-                                global_normalization_factor=num_layer_tokens,
+                                student, teacher, layer_mask, k=mtp_loss_topk, roll_shift=roll_shift, **norm
                             )
+                        )
+                        continue
+                    teacher = build_teacher_logits(teacher_src, layer_idx, packed_seq_params, cp_group)
+                    if fused:
+                        # vocab_size_tp, the padded shard width, bounds every rank's unpadded slice of the weight. The
+                        # block-sparse backend scores only layer_mask's rows, as the policy's LM head its loss mask's.
+                        loss, entropy = draft_soft_ce_fused(
+                            student,
+                            teacher,
+                            weight,
+                            layer_mask,
+                            max_shard_vocab_size=vocab_size_tp,
+                            block_sparse=self._fused_lm_head_block_sparse,
+                            **norm,
                         )
                     else:
-                        teacher_logits = build_teacher_logits(teacher_src, layer_idx)
-                        per_layer_losses.append(
-                            draft_soft_ce(
-                                student_logits,
-                                teacher_logits,
-                                layer_mask,
-                                vocab_parallel_group=tp_grp,
-                                chunk_size=mtp_loss_chunk_size,
-                                global_normalization_factor=num_layer_tokens,
-                            )
+                        loss = draft_soft_ce(student, teacher, layer_mask, chunk_size=mtp_loss_chunk_size, **norm)
+                        entropy = rolled_draft_teacher_entropy(
+                            teacher_entropy,
+                            layer_mask,
+                            layer_idx,
+                            packed_seq_params,
+                            cp_group,
+                            global_normalization_factor=num_layer_tokens,
                         )
+                    per_layer_losses.append(loss)
+                    kls.append(loss.detach() - entropy)
                 depth_losses = torch.stack(per_layer_losses)
                 draft_loss = combine_depth_losses(depth_losses, self.cfg.mtp.depth_loss_gamma)
-                # Drop the dict's reference so the tensor is freed after this microbatch's backward
-                # (the autograd graph still holds it until then) instead of lingering.
-                del state[_MTP_STUDENT_LOGITS_KEY]
-                student_logits_list = None
+                student_outputs = None
+                # Under CP each rank scores only its own tokens (the gradient all-reduce sums the parts), so the
+                # metrics are summed over the CP group: the draft loss, each depth's part, and the KL part combined
+                # over the depths as the loss is. The top-k loss logs no KL.
+                values = [draft_loss.detach()[None], depth_losses.detach()]
+                if kls:
+                    values.append(combine_depth_losses(torch.stack(kls), self.cfg.mtp.depth_loss_gamma)[None])
+                values = torch.cat(values).float()
+                if cp_size > 1:
+                    torch.distributed.all_reduce(values, group=cp_group)
+                draft_metrics = {"mtp_loss": values[0].item(), **_mtp_depth_metrics(values[1 : 1 + len(depth_losses)])}
+                if kls:
+                    draft_metrics["mtp_kl_loss"] = values[-1].item()
 
             # SFT objectives need no RL entropy/KL pass. Anchored objectives
             # already include their token-level KL in ``policy_loss``.
@@ -981,7 +1042,7 @@ class MegatronModelWrapper:
                     metrics["loss_metrics/" + key] = value
                 if draft_loss is not None:
                     metrics["mtp_loss"] = draft_loss.detach().item()
-                    metrics.update(_mtp_depth_metrics(depth_losses))
+                metrics.update(draft_metrics)
                 return loss_output(loss, metrics)
 
             # RL path: add optional KL/entropy terms
@@ -1075,7 +1136,7 @@ class MegatronModelWrapper:
             }
             if draft_loss is not None:
                 metrics["mtp_loss"] = draft_loss.detach().item()
-                metrics.update(_mtp_depth_metrics(depth_losses))
+            metrics.update(draft_metrics)
             for k, v in loss_metrics.items():
                 metrics["loss_metrics/" + k] = v
             if centering_inputs is not None:
@@ -1156,8 +1217,8 @@ class MegatronModelWrapper:
 
             # Project the MTP hidden states through the shared output layer so loss_func can score the
             # draft loss, in the teacher's layout.
-            if student_hidden is not None and mtp_hard_label and self._fused_lm_head:
-                # The hard-label loss scores the heads' hidden states through the fused LM-head log-prob op
+            if student_hidden is not None and self._fused_lm_head:
+                # Both draft losses score the heads' hidden states through the fused LM-head log-prob op
                 # (the output weight is detached there). The policy's output processor gathers the
                 # sequence-parallel shards, maps [seq, batch, hidden] -> [batch, seq, hidden] (packed
                 # [1, T, H] or de-padded) and reduces the input grad across TP, as for the decoder output.
@@ -1177,7 +1238,13 @@ class MegatronModelWrapper:
             if microbatch.replay_routes is not None:
                 setup_per_microbatch_replay_backward()
 
-            return outputs, partial(loss_func, loss_inputs=microbatch.loss_inputs, state=state)
+            # The distribution draft loss rolls its teacher across the CP ranks with the model's packed_seq_params.
+            return outputs, partial(
+                loss_func,
+                loss_inputs=microbatch.loss_inputs,
+                state=state,
+                packed_seq_params=microbatch.model_inputs.packed_seq_params,
+            )
 
         # batch should be a list of micro-batches
         batch_generator = make_batch_generator(micro_batches, vpp_size=len(self.actor_module))

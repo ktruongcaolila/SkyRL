@@ -19,7 +19,7 @@ Source code: `examples/train/spec_decode/`.
 
 During RL training, rollouts (generation) are typically the throughput bottleneck. Speculative decoding improves throughput (at lower batch size) with a small, cheap **drafter** that proposes the next `k` tokens, which the policy then verifies in a single forward pass.
 
-Since the policy distribution changes in RL, the drafter must be co-trained to stay aligned. By default SkyRL trains the MTP heads with a hard-label cross-entropy on the tokens the policy generated. At CP=1 and PP=1, the `distribution` loss (a top-k soft cross-entropy against the policy's own next-token distribution) is an option.
+Since the policy distribution changes in RL, the drafter must be co-trained to stay aligned. By default SkyRL trains the MTP heads with a hard-label cross-entropy on the tokens the policy generated. The `distribution` loss (a soft cross-entropy against the policy's own next-token distribution) is an option; it also runs under CP, PP and the fused LM head.
 
 There are two pieces:
 
@@ -66,19 +66,19 @@ The high-level knob:
 | `trainer.mtp.depth_attention` | `first_depth_kv` | What the unrolled depths' attention reads. `first_depth_kv`: depth 1's keys through depth 1's DSA top-k, as vLLM's draft steps with a checkpoint that sets `index_share_for_mtp_iteration` (GLM-5.x; other checkpoints are rejected). `unrolled`: each depth's own keys and top-k, megatron-core's repeated-layer chain. |
 | `trainer.mtp.depth_loss_gamma` | `null` | Weight depth `j`'s loss by `exp(-(j-1)/gamma)`, normalized to sum to 1; `null` averages the depths. A deeper draft token only counts when the shallower ones are accepted, so its acceptance matters less. |
 | `trainer.mtp.loss_weight` | `0.1` | Weight `w` of the draft loss in `policy_loss + w * draft_loss`. The draft loss is a token mean over the whole mini-batch (every microbatch and DP rank), so each token weighs the same however the mini-batch is split. |
-| `trainer.mtp.loss_type` | `hard_label` | Draft loss. `distribution` distills the policy's full next-token distribution, so it needs CP=1, PP=1 and `trainer.fused_lm_head_logprob=false`. `hard_label` is cross-entropy on the generated tokens and also runs with CP, PP and the fused LM head. |
+| `trainer.mtp.loss_type` | `hard_label` | Draft loss. `distribution` distills the policy's untempered next-token distribution and logs its KL part as `mtp_kl_loss`; with the fused LM head it needs `trainer.fused_lm_head_logprob_backend=triton` (or `triton_block_sparse`). `hard_label` is cross-entropy on the generated tokens. Both run with CP, PP and the fused LM head. `distribution` needs `trainer.mtp.enabled=true`: with MTP off there are no heads to train, so config validation rejects it. |
 | `trainer.mtp.lr` | `null` | Peak learning rate of the MTP heads, in their own optimizer param group on the policy's schedule. `null` uses the policy's `optimizer_config.lr`. A pretrained head barely moves at an RL lr such as `1e-6`, so a head that should track the policy usually needs a larger one. |
 | `trainer.mtp.lr_warmup_steps` | `0` | Linear warmup of the heads' own lr (needs `trainer.mtp.lr`): optimizer step `n` sets it to `trainer.mtp.lr * n / lr_warmup_steps`, then the heads follow the policy's schedule. Without it, Adam's first steps move every head weight by about the full lr, which at a large `trainer.mtp.lr` can drop draft acceptance. |
 
-Megatron-side fields tune the draft loss; most `distribution` runs only need `mtp_loss_topk`. The `hard_label` loss rejects a set `mtp_loss_topk`:
+Megatron-side fields tune the draft loss; most `distribution` runs only need `mtp_loss_topk`. The `hard_label` loss rejects a set `mtp_loss_topk`; the fused-LM-head `distribution` loss (exact, without the logits) and a run with `trainer.mtp.enabled=false` ignore it, with a warning:
 
 | Field | Default | Description |
 |---|---|---|
 | `mtp_num_layers` | `null` | Head count. `null` honors the model's HF config; `0` force-disables MTP. |
 | `mtp_loss_topk` | `null` | `distribution` only. Distill the teacher's top-k tokens instead of the full vocab: `O(seq*k)` memory rather than `O(seq*vocab)`. `null` uses the exact full-vocab loss. |
-| `mtp_loss_chunk_size` | `1024` | Sequence-chunk size for the draft loss, to bound peak memory: `distribution` checkpoints each chunk of its full-vocab soft cross-entropy (and ignores it when `mtp_loss_topk` is set), `hard_label` chunks its log-prob computation. Numerically identical to no chunking. |
+| `mtp_loss_chunk_size` | `1024` | Sequence-chunk size for the draft loss, to bound peak memory: `distribution` checkpoints each chunk of its full-vocab soft cross-entropy (and ignores it when `mtp_loss_topk` is set or under the fused LM head, which never builds the logits), `hard_label` chunks its log-prob computation. Numerically identical to no chunking. |
 | `mtp_loss_weight` | `0.1` | Set automatically from `trainer.mtp.loss_weight`. |
-| `mtp_loss_type` | `hard_label` | Set automatically from `trainer.mtp.loss_type`. |
+| `mtp_loss_type` | `hard_label` | Set automatically from `trainer.mtp.loss_type`. Setting `distribution` here with `trainer.mtp.enabled=false` is rejected too. |
 
 ## Example
 

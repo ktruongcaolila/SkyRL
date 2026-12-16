@@ -223,6 +223,26 @@ def test_autotuned_epilogues_do_not_overwrite_inputs() -> None:
         assert expected_output_arguments[node.name] <= argument_names
 
 
+def test_benchmark_autotune_sweep_launches_the_mainloop() -> None:
+    """``bench_fused_linear_logprob.py --autotune-sweep`` launches the forward mainloop itself, autotuned and with each
+    schedule, so its arguments must track the kernel's signature. One tiny shape through the sweep: every schedule
+    launches (the sweep records a failing one instead of raising) and the autotuned call picks one of them."""
+    import importlib.util
+    import sys
+
+    path = Path(fused_linear_logprob_triton.__file__).parents[4] / "benchmarks/bench_fused_linear_logprob.py"
+    spec = importlib.util.spec_from_file_location("skyrl_bench_fused_linear_logprob_test", path)
+    bench = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bench
+    spec.loader.exec_module(bench)
+    module = bench._load_kernel_module()
+    shape = bench.AutotuneLocalShape("tiny", hidden_size=128, vocab_size=2048, num_tokens=256)
+    result = bench._benchmark_autotune_shape(module, shape, torch.device("cuda"), repetitions=1)
+    assert result["failures"] == {}, result["failures"]
+    assert len(result["all_config_ms"]) == len(module._FORWARD_MAINLOOP_CONFIG_SPECS)
+    assert tuple(result["selected_config"].values()) in module._FORWARD_MAINLOOP_CONFIG_SPECS
+
+
 @pytest.mark.parametrize(
     ("num_tokens", "expected_bucket"),
     [
@@ -528,7 +548,10 @@ def test_adapter_reuses_projection_for_no_grad_entropy(with_active_mask) -> None
     torch.testing.assert_close(logprobs.float(), expected_logprobs, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(entropy, expected_entropy, atol=2e-2, rtol=2e-2)
     (-logprobs.sum()).backward()
-    torch.testing.assert_close(leaf_hidden.grad, baseline_hidden.grad, atol=0, rtol=0)
+    # The backward rebuilds q from the saved max and log-normalizer, so it inherits that possible one-step difference:
+    # a d_logit can round to bf16 one step apart. Hence one bf16 step (2^-7 relative), and near zero a few d_logit
+    # steps: one at 1 / vocab (2^-7 / 2048 ≈ 3.8e-6) through a typical weight (|W| ≈ 0.09) moves dHidden by 3.4e-7.
+    torch.testing.assert_close(leaf_hidden.grad, baseline_hidden.grad, atol=1e-6, rtol=2**-7)
     torch.testing.assert_close(leaf_weight.grad, baseline_weight.grad, atol=2e-4, rtol=2e-3)
     if active_mask is not None:
         assert torch.count_nonzero(logprobs[~active_mask]) == 0
@@ -696,3 +719,516 @@ def test_frozen_weight_skips_weight_grad(monkeypatch) -> None:
     assert returned_d_weight[1] is None and w.grad is None
     torch.testing.assert_close(lp.detach(), ref_lp.detach())
     torch.testing.assert_close(h.grad, ref_h.grad)
+
+
+SOFT_TARGET_CASES = ("random", "all_masked", "large_logits", "one_hot_teacher", "student_is_teacher")
+
+
+def _soft_target_inputs(case, dtype, true_vocab):
+    """Student hidden, teacher hidden, weight and upstream per-token grad for one soft-target ``case``, the same on
+    every rank. Zero row grads stand in for a loss mask: 30% of the rows, or every row for ``all_masked``.
+    ``large_logits`` scales each row's largest |logit| to 50 (50 / τ after the temperature); ``one_hot_teacher``
+    points each teacher row along one weight row, a logit 40 over the rest's ~N(0, 2.5²)."""
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(0)
+    num_tokens, hidden_size = 2 * 67, 256
+    hidden = torch.randn(num_tokens, hidden_size, device=device, generator=generator)
+    teacher = hidden + 0.5 * torch.randn(num_tokens, hidden_size, device=device, generator=generator)
+    weight = torch.randn(true_vocab, hidden_size, device=device, generator=generator) * 0.15
+    grad = torch.randn(num_tokens, device=device, generator=generator)
+    grad[torch.rand(num_tokens, device=device, generator=generator) < 0.3] = 0.0
+    if case == "all_masked":
+        grad.zero_()
+    elif case == "large_logits":
+        hidden = hidden * (50.0 / (hidden @ weight.t()).abs().amax(-1, keepdim=True))
+        teacher = teacher * (50.0 / (teacher @ weight.t()).abs().amax(-1, keepdim=True))
+    elif case == "one_hot_teacher":
+        rows = weight[torch.randint(0, true_vocab, (num_tokens,), device=device, generator=generator)]
+        teacher = 40.0 * rows / rows.pow(2).sum(-1, keepdim=True)
+    elif case == "student_is_teacher":
+        teacher = hidden.clone()
+    else:
+        assert case == "random", case
+    return hidden.to(dtype), teacher.to(dtype), weight.to(dtype), grad
+
+
+def _soft_target_run(group, hidden, teacher, weight, grad, temperature, max_shard_vocab_size=None):
+    """The host functions on a soft target: E_p[log q], the teacher's entropy, dHidden summed over ``group`` (fp64)
+    and this shard's dW. Under TP, ``max_shard_vocab_size`` is the widest shard's width."""
+    labels = torch.full((hidden.shape[0],), fused_linear_logprob_triton._OOV_LABEL_SENTINEL, device=hidden.device)
+    lp, entropy, maximum, log_normalizer, _ = fused_linear_logprob_triton.efficient_entropy_forward(
+        hidden,
+        weight,
+        labels,
+        temperature,
+        group,
+        compute_entropy=True,
+        teacher_hidden=teacher,
+        max_shard_vocab_size=max_shard_vocab_size,
+    )
+    saved = (hidden, weight, labels, maximum, log_normalizer, lp, None, False, temperature, group)
+    d_hidden, d_weight = fused_linear_logprob_triton.efficient_entropy_backward(
+        grad, None, *saved, compute_entropy=False, teacher_hidden=teacher
+    )
+    d_hidden = d_hidden.double()
+    if group is not None:
+        dist.all_reduce(d_hidden, group=group)
+    return lp, entropy, d_hidden, d_weight
+
+
+def _soft_target_check(rank, group, dtype, true_vocab, shard_width, temperature, case="random") -> dict:
+    """A soft target through the host functions, against fp64 autograd on materialized logits: E_p[log q] and the
+    teacher's entropy, and the student's dHidden (summed over TP) and dW shard (p is a constant). Rank r holds the
+    vocab rows [r * shard_width, ...) of ``true_vocab``. Under TP, also against the TP = 1 kernel on the whole
+    vocab: the split must not change the loss, H(p) or the summed dHidden."""
+    hidden, teacher, weight, grad = _soft_target_inputs(case, dtype, true_vocab)
+    start = rank * shard_width
+    shard = weight[start : start + shard_width].contiguous()
+    lp, entropy, d_hidden, d_weight = _soft_target_run(group, hidden, teacher, shard, grad, temperature, shard_width)
+
+    ref_hidden = hidden.double().requires_grad_(True)
+    ref_weight = weight.double().requires_grad_(True)
+    student_logits = ref_hidden @ ref_weight.t() / temperature
+    log_q = torch.log_softmax(student_logits, dim=-1)
+    log_p = torch.log_softmax(teacher.double() @ ref_weight.detach().t() / temperature, dim=-1)
+    ref_lp = (log_p.exp() * log_q).sum(-1)
+    (ref_lp * grad.double()).sum().backward()
+    tol = _tol_for_dtype(dtype)
+    ref_d_weight = ref_weight.grad[start : start + shard_width]
+    if case == "large_logits":
+        # dW's entries that cancel to near zero carry the rounding of their large terms: fp32's at |logit| ~ 83
+        # (torch's own fp32 materialized dW misses fp64 there by as much) and bf16's at |dW| ~ 85. Compare the
+        # shard as a whole.
+        d_weight_rel_l2 = float((d_weight.double() - ref_d_weight).norm() / ref_d_weight.norm())
+        d_weight_ok = d_weight_rel_l2 < (5e-5 if dtype == torch.float32 else 1e-2)
+    else:
+        d_weight_ok = torch.allclose(d_weight.double(), ref_d_weight, **tol)
+    result = {
+        "lp_dtype": str(lp.dtype),
+        "finite": all(bool(torch.isfinite(t).all()) for t in (lp, entropy, d_hidden, d_weight)),
+        "lp": torch.allclose(lp, ref_lp.detach(), **tol),
+        "entropy": torch.allclose(entropy.double(), -(log_p.exp() * log_p).sum(-1), **tol),
+        "d_hidden": torch.allclose(d_hidden, ref_hidden.grad, **tol),
+        "d_weight": d_weight_ok,
+        "masked_rows_get_no_grad": bool((d_hidden[grad == 0] == 0).all()),
+        "lp_max_abs": float((lp - ref_lp).abs().max()),
+        "d_hidden_max_abs": float((d_hidden - ref_hidden.grad).abs().max()),
+        # What the edge cases set up, and E_p[log q] + H(p) = -KL(p || q).
+        "logit_abs_max": float(student_logits.detach().abs().max()),
+        "teacher_top_p_min": float(log_p.exp().amax(-1).min()),
+        "kl_max_abs": float((lp + entropy.double()).abs().max()),
+        "d_hidden_abs_max": float(d_hidden.abs().max()),
+        "d_weight_abs_max": float(d_weight.abs().max()),
+    }
+    if group is not None:
+        tp1_lp, tp1_entropy, tp1_d_hidden, _ = _soft_target_run(None, hidden, teacher, weight, grad, temperature)
+        result |= {
+            "tp1_lp_max_abs": float((lp - tp1_lp).abs().max()),
+            "tp1_entropy_max_abs": float((entropy - tp1_entropy).abs().max()),
+            "tp1_d_hidden_max_abs": float((d_hidden - tp1_d_hidden).abs().max()),
+        }
+    return result
+
+
+def _soft_target_worker(rank, world_size, port, dtype_str, true_vocab, shard_width, temperature, ret_dict):
+    os.environ.update(MASTER_ADDR="localhost", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world_size))
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    fused_linear_logprob_triton.FORCE_FP32_IEEE_PRECISION = dtype_str == "fp32"
+    try:
+        torch.cuda.set_device(0)
+        dtype = torch.float32 if dtype_str == "fp32" else torch.bfloat16
+        ret_dict[rank] = _soft_target_check(rank, dist.group.WORLD, dtype, true_vocab, shard_width, temperature)
+    finally:
+        dist.destroy_process_group()
+
+
+def _assert_soft_target_ok(result) -> None:
+    assert result["lp_dtype"] == "torch.float64", result
+    for key in ("finite", "lp", "entropy", "d_hidden", "d_weight", "masked_rows_get_no_grad"):
+        assert result[key], (key, result)
+
+
+# Ragged vocabs: one partial split, a partial last split, and a prime vocab past the backward's 9504-wide split.
+@pytest.mark.parametrize("vocab", [1000, 2500, 10007])
+@pytest.mark.parametrize("temperature", [1.0, 0.6])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_soft_target_matches_materialized_reference(monkeypatch, vocab, temperature, dtype) -> None:
+    monkeypatch.setattr(fused_linear_logprob_triton, "FORCE_FP32_IEEE_PRECISION", dtype == torch.float32)
+    _assert_soft_target_ok(_soft_target_check(0, None, dtype, vocab, vocab, temperature))
+
+
+@pytest.mark.parametrize("case", [c for c in SOFT_TARGET_CASES if c != "random"])
+@pytest.mark.parametrize("vocab", [2500, 10007])  # a short last forward split; several, and two backward splits
+@pytest.mark.parametrize("temperature", [1.0, 0.6])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_soft_target_edge_cases_match_materialized_reference(monkeypatch, case, vocab, temperature, dtype) -> None:
+    """Every row masked (no gradient anywhere, nothing NaN), logits of ±50 / τ, a nearly one-hot teacher, and a
+    teacher equal to the student (KL = 0, so the gradient is 0), each against the fp64 reference."""
+    monkeypatch.setattr(fused_linear_logprob_triton, "FORCE_FP32_IEEE_PRECISION", dtype == torch.float32)
+    result = _soft_target_check(0, None, dtype, vocab, vocab, temperature, case)
+    _assert_soft_target_ok(result)
+    zero_tol = 1e-5 if dtype == torch.float32 else 1e-3
+    if case == "all_masked":
+        assert result["d_hidden_abs_max"] == 0.0 and result["d_weight_abs_max"] == 0.0, result
+    elif case == "large_logits":
+        assert abs(result["logit_abs_max"] - 50.0 / temperature) < 1.0, result
+    elif case == "one_hot_teacher":
+        assert result["teacher_top_p_min"] > 1.0 - 1e-6, result
+    else:
+        assert result["kl_max_abs"] < zero_tol and result["d_hidden_abs_max"] < zero_tol, result
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.6])
+def test_soft_target_d_hidden_matches_finite_differences(monkeypatch, temperature) -> None:
+    """The backward's dHidden against central differences of the forward's own E_p[log q], on 3 tokens, hidden 128
+    and a vocab of two forward splits (the second short). The forward scores rows independently, so every
+    (token, coordinate, ±) perturbation is one row of a single call."""
+    monkeypatch.setattr(fused_linear_logprob_triton, "FORCE_FP32_IEEE_PRECISION", True)
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(3)
+    num_tokens, hidden_size, vocab, eps = 3, 128, 1100, 3e-2
+    hidden = torch.randn(num_tokens, hidden_size, device=device, generator=generator)
+    teacher = hidden + 0.5 * torch.randn(num_tokens, hidden_size, device=device, generator=generator)
+    weight = torch.randn(vocab, hidden_size, device=device, generator=generator) * 0.15
+    grad = torch.randn(num_tokens, device=device, generator=generator)
+    _, _, d_hidden, _ = _soft_target_run(None, hidden, teacher, weight, grad, temperature)
+
+    step = eps * torch.eye(hidden_size, device=device)
+    perturbed = (hidden[:, None, None, :] + torch.stack([step, -step])[None]).reshape(-1, hidden_size)
+    teachers = teacher[:, None, None, :].expand(num_tokens, 2, hidden_size, hidden_size).reshape(-1, hidden_size)
+    labels = torch.full((perturbed.shape[0],), fused_linear_logprob_triton._OOV_LABEL_SENTINEL, device=device)
+    lp = fused_linear_logprob_triton.efficient_entropy_forward(
+        perturbed.contiguous(), weight, labels, temperature, None, teacher_hidden=teachers.contiguous()
+    )[0].view(num_tokens, 2, hidden_size)
+    finite_differences = grad.double()[:, None] * (lp[:, 0] - lp[:, 1]) / (2 * eps)
+    # Measured: within 3.1e-5 of entries whose median is ~1e-2 (τ = 1) and ~3e-2 (τ = 0.6).
+    torch.testing.assert_close(d_hidden, finite_differences, atol=1e-4, rtol=1e-3)
+
+
+# TP = 2 and 4, with equal shards and with an unpadded last shard narrower by a whole forward split (2 splits vs 1).
+@pytest.mark.parametrize(
+    ("world_size", "true_vocab", "shard_width"),
+    [(2, 2200, 1100), (2, 2260, 1280), (4, 4400, 1100), (4, 4100, 1152)],
+)
+@pytest.mark.parametrize("dtype_str", ["fp32", "bf16"])
+def test_soft_target_tp_matches_materialized_reference(world_size, true_vocab, shard_width, dtype_str) -> None:
+    ctx = mp.get_context("spawn")
+    ret = ctx.Manager().dict()
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    args = (world_size, port, dtype_str, true_vocab, shard_width, 0.6, ret)
+    mp.spawn(_soft_target_worker, args=args, nprocs=world_size, join=True)
+    assert len(ret) == world_size
+    # Against the TP = 1 kernel: fp32 differs only in reduction order; bf16 also rounds each rank's dHidden part to
+    # bf16, so its bound is relative to the gradient's size.
+    d_hidden_rtol = 5e-6 if dtype_str == "fp32" else 2e-2
+    for result in ret.values():
+        _assert_soft_target_ok(result)
+        assert result["tp1_lp_max_abs"] < 1e-5 and result["tp1_entropy_max_abs"] < 1e-5, result
+        assert result["tp1_d_hidden_max_abs"] < d_hidden_rtol * result["d_hidden_abs_max"], result
+
+
+# One schedule per kernel, so the dense and the masked runs tile every row alike: an active row's arithmetic is then
+# the same in both, and only the masking can tell them apart.
+_PINNED_SCHEDULES = {
+    "efficient_entropy_kernel_general_mainloop": (64, 64, 32, 3, 4),
+    "efficient_entropy_backward_kernel_general_d_logits_split_N": (64, 64, 32, 8, 3, 4),
+    "efficient_entropy_triton_kernel_epilogue": (32, 32, 4),
+    "efficient_entropy_triton_kernel_epilogue_tp": (32, 32, 4),
+    "efficient_entropy_triton_epilogue_tp_update": (32, 4),
+}
+
+
+def _pin_schedules(monkeypatch) -> None:
+    for name, spec in _PINNED_SCHEDULES.items():
+        autotuner = getattr(fused_linear_logprob_triton, name)
+        if len(spec) == 6:
+            block_m, block_n, block_k, group_m, stages, warps = spec
+            meta = dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=block_n, BLOCK_SIZE_K=block_k, GROUP_SIZE_M=group_m)
+            config = triton.Config(meta, num_stages=stages, num_warps=warps)
+        elif len(spec) == 5:
+            block_m, block_n, block_k, stages, warps = spec
+            meta = dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=block_n, BLOCK_SIZE_K=block_k)
+            config = triton.Config(meta, num_stages=stages, num_warps=warps)
+        elif len(spec) == 3:
+            config = triton.Config(dict(BLOCK_SIZE_M=spec[0], BLOCK_SIZE_N=spec[1]), num_warps=spec[2])
+        else:
+            config = triton.Config(dict(BLOCK_SIZE_M=spec[0]), num_warps=spec[1])
+        monkeypatch.setattr(autotuner, "configs", [config])
+        monkeypatch.setattr(autotuner, "cache", {})
+
+
+ACTIVE_PATTERNS = ("runs", "all_active", "all_inactive")
+
+
+def _active_pattern(pattern: str, batch: int, seq: int, device) -> torch.Tensor:
+    """``runs``: a short active head, a whole inactive 64-row tile and more, then active runs that start and end
+    mid-tile (a [batch, seq] mask read row-major, as the kernel's rows are)."""
+    mask = torch.zeros(batch * seq, dtype=torch.bool, device=device)
+    if pattern == "runs":
+        mask[:20] = True
+        mask[200:260] = True
+        mask[333:451] = True
+        mask[batch * seq - 57 :] = True
+    elif pattern == "all_active":
+        mask[:] = True
+    else:
+        assert pattern == "all_inactive", pattern
+    return mask.reshape(batch, seq)
+
+
+def _soft_target_active_check(group, rank, shard_width, true_vocab, dtype, pattern, with_spans) -> dict:
+    """A soft target through the adapter with ``active_mask`` (and its spans), against the same call without one:
+    inactive rows return exactly 0 and get exactly no gradient, even with a nonzero upstream gradient there, and
+    active rows return the dense run's values. Rank ``rank`` holds vocab rows ``[rank * shard_width, ...)``."""
+    from skyrl.backends.skyrl_train.distributed.megatron.active_spans import (
+        build_row_active_metadata,
+    )
+
+    device = torch.device("cuda")
+    batch, seq = 2, 300
+    generator = torch.Generator(device=device).manual_seed(5)
+    hidden = torch.randn(batch, seq, 256, device=device, generator=generator)
+    teacher = hidden + 0.5 * torch.randn(batch, seq, 256, device=device, generator=generator)
+    weight = torch.randn(true_vocab, 256, device=device, generator=generator) * 0.15
+    weight = weight[rank * shard_width : (rank + 1) * shard_width].contiguous()
+    upstream = torch.randn(batch, seq, device=device, generator=generator)
+    hidden, teacher, weight = hidden.to(dtype), teacher.to(dtype), weight.to(dtype)
+    active = build_row_active_metadata(_active_pattern(pattern, batch, seq, device))
+    tp = group is not None and dist.get_world_size(group) > 1
+
+    def run(active_mask, active_spans, grad):
+        student = hidden.clone().requires_grad_(True)
+        args = (student, weight, teacher, 0, 0, 0, group, False, active_mask, active_spans, True, False)
+        lp, entropy = FusedLinearLogprobTriton.apply(*args, shard_width if tp else None)
+        lp.backward(grad.to(lp.dtype))
+        return lp.detach(), entropy, student.grad
+
+    mask = active.active_mask
+    # Dense, with the upstream gradient masked as a loss mask would; masked, with it unmasked.
+    dense = run(None, None, upstream * mask)
+    masked = run(mask, active.active_spans if with_spans else None, upstream)
+    inactive = ~mask
+    return {
+        "spans": active.active_spans,
+        "inactive_zero": [bool((t[inactive] == 0).all()) for t in masked],
+        "finite": [bool(torch.isfinite(t).all()) for t in masked],
+        # Forward: the same tiles on the active rows, so the same values.
+        "active_equal": [torch.equal(m[mask], d[mask]) for m, d in zip(masked[:2], dense[:2])],
+        "grad_max_abs_diff": (
+            float((masked[2][mask].double() - dense[2][mask].double()).abs().max()) if bool(mask.any()) else 0.0
+        ),
+        "grad_abs_max": float(dense[2].abs().max()),
+    }
+
+
+def _assert_soft_target_active_ok(result, dtype, with_spans) -> None:
+    assert all(result["inactive_zero"]) and all(result["finite"]), result
+    assert all(result["active_equal"]), result
+    # Without spans the d-hidden GEMMs see the same d-logits; spans run them on fewer rows, which may round
+    # differently (by a bf16 ulp in the bf16 gradient).
+    bound = 0.0 if not with_spans else (1e-6 if dtype == torch.float32 else 1e-2) * result["grad_abs_max"]
+    assert result["grad_max_abs_diff"] <= bound, result
+
+
+@pytest.mark.parametrize("with_spans", [False, True], ids=["mask", "mask_and_spans"])
+@pytest.mark.parametrize("pattern", ACTIVE_PATTERNS)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_soft_target_active_mask_matches_dense_on_active_rows(monkeypatch, dtype, pattern, with_spans) -> None:
+    """The block-sparse path of the soft target (the distribution draft loss under ``triton_block_sparse``): rows
+    off the mask score 0 and get no gradient, tiles without an active row are skipped, and the active rows match the
+    dense call, over a vocab of several forward splits and two backward ones."""
+    monkeypatch.setattr(fused_linear_logprob_triton, "FORCE_FP32_IEEE_PRECISION", dtype == torch.float32)
+    _pin_schedules(monkeypatch)
+    result = _soft_target_active_check(None, 0, 10007, 10007, dtype, pattern, with_spans)
+    _assert_soft_target_active_ok(result, dtype, with_spans)
+    if pattern == "all_inactive":
+        assert result["spans"] == ()
+
+
+def _soft_target_active_worker(rank, world_size, port, dtype_str, true_vocab, shard_width, with_spans, ret_dict):
+    os.environ.update(MASTER_ADDR="localhost", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world_size))
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    fused_linear_logprob_triton.FORCE_FP32_IEEE_PRECISION = dtype_str == "fp32"
+    try:
+        torch.cuda.set_device(0)
+        dtype = torch.float32 if dtype_str == "fp32" else torch.bfloat16
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _pin_schedules(monkeypatch)
+            ret_dict[rank] = _soft_target_active_check(
+                dist.group.WORLD, rank, shard_width, true_vocab, dtype, "runs", with_spans
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("with_spans", [False, True], ids=["mask", "mask_and_spans"])
+@pytest.mark.parametrize("dtype_str", ["fp32", "bf16"])
+def test_soft_target_active_mask_matches_dense_under_tp(dtype_str, with_spans) -> None:
+    """The same at TP = 2, with an unpadded last shard narrower by a whole forward split: the TP epilogues mask the
+    stacked teacher rows too."""
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    ret = mp.get_context("spawn").Manager().dict()
+    args = (2, port, dtype_str, 2260, 1280, with_spans, ret)
+    mp.spawn(_soft_target_active_worker, args=args, nprocs=2, join=True)
+    dtype = torch.float32 if dtype_str == "fp32" else torch.bfloat16
+    for result in ret.values():
+        _assert_soft_target_active_ok(result, dtype, with_spans)
+
+
+_COLLECTIVES = ("all_reduce", "all_gather", "all_gather_into_tensor", "reduce_scatter_tensor", "broadcast")
+
+
+def _one_rank_group_worker(rank, port, ret_dict):
+    """The draft loss's soft target and the policy's hard label, each forward and backward, with no group and with a
+    one-rank group (Megatron's TP group at TP = 1): the group's run must make no collective and no GPU->CPU sync, and
+    match the ungrouped run bit for bit."""
+    os.environ.update(MASTER_ADDR="localhost", MASTER_PORT=str(port), RANK="0", WORLD_SIZE="1")
+    dist.init_process_group(backend="gloo", rank=0, world_size=1)
+    try:
+        torch.cuda.set_device(0)
+        from skyrl.backends.skyrl_train.mtp.soft_ce import draft_soft_ce_fused
+
+        hidden, teacher, weight, _ = _soft_target_inputs("random", torch.bfloat16, 2500)
+        batch, seq = 2, 67
+        student, teacher = hidden.reshape(batch, seq, -1), teacher.reshape(batch, seq, -1)
+        generator = torch.Generator(device="cuda").manual_seed(2)
+        mask = (torch.rand(batch, seq, device="cuda", generator=generator) > 0.3).float()
+        target = torch.randint(0, weight.shape[0], (batch, seq), device="cuda", generator=generator)
+
+        def run(group):
+            soft_hidden = student.detach().clone().requires_grad_(True)
+            loss, entropy = draft_soft_ce_fused(soft_hidden, teacher, weight, mask, None, group)
+            loss.backward()
+            hard_hidden = student.detach().clone().requires_grad_(True)
+            hard_weight = weight.detach().clone().requires_grad_(True)
+            lp, lp_entropy = FusedLinearLogprobTriton.apply(
+                hard_hidden, hard_weight, target, 0, weight.shape[0], seq, group, False, None, None, True, True
+            )
+            ((lp * mask).sum() + 0.1 * lp_entropy.sum()).backward()
+            return loss, entropy, soft_hidden.grad, lp, lp_entropy, hard_hidden.grad, hard_weight.grad
+
+        reference = run(None)  # also fills the autotune caches: their benchmarking synchronizes
+        calls = []
+        originals = {name: getattr(dist, name) for name in _COLLECTIVES}
+
+        def counting(name):
+            def collective(*args, **kwargs):
+                calls.append(name)
+                return originals[name](*args, **kwargs)
+
+            return collective
+
+        for name in _COLLECTIVES:
+            setattr(dist, name, counting(name))
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            grouped = run(dist.group.WORLD)
+        except RuntimeError as e:
+            ret_dict["error"] = str(e)
+            grouped = None
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+            for name, fn in originals.items():
+                setattr(dist, name, fn)
+        ret_dict["calls"] = calls
+        ret_dict["equal"] = None if grouped is None else [torch.equal(a, b) for a, b in zip(reference, grouped)]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_one_rank_tp_group_makes_no_collective_or_sync() -> None:
+    """At TP = 1 Megatron's TP group is a real one-rank group, not ``None``: the kernel must take its single-device
+    path there, for the draft loss's soft target (which once all-reduced its widest shard and read it back with
+    ``int()`` every call) and for the policy's hard label, with results identical to passing no group."""
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    ret = mp.get_context("spawn").Manager().dict()
+    mp.spawn(_one_rank_group_worker, args=(port, ret), nprocs=1, join=True)
+    assert "error" not in ret, ret.get("error")
+    assert ret["calls"] == [], ret["calls"]
+    assert ret["equal"] == [True] * 7, ret["equal"]
+
+
+@pytest.mark.parametrize("block_sparse", [False, True], ids=["dense", "block_sparse"])
+@pytest.mark.parametrize("mask_kind", ["partial", "all_masked"])
+@pytest.mark.parametrize("case", [c for c in SOFT_TARGET_CASES if c != "all_masked"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_draft_soft_ce_fused_matches_materialized_draft_loss(monkeypatch, dtype, case, mask_kind, block_sparse) -> None:
+    """The MTP distribution draft loss through the adapter equals ``draft_soft_ce`` / ``draft_teacher_entropy`` of
+    the materialized fp64 logits, with the student's gradient: none on masked rows, and an all-masked microbatch
+    (normalized by the mini-batch's count, as padding microbatches are) scores 0 without NaN. The weight gets no
+    gradient, and a teacher equal to the student has zero KL and zero gradient. The same with ``block_sparse``,
+    which scores only the mask's rows."""
+    from skyrl.backends.skyrl_train.mtp.soft_ce import (
+        draft_soft_ce,
+        draft_soft_ce_fused,
+        draft_teacher_entropy,
+    )
+
+    monkeypatch.setattr(fused_linear_logprob_triton, "FORCE_FP32_IEEE_PRECISION", dtype == torch.float32)
+    device = torch.device("cuda")
+    batch, seq, vocab = 2, 67, 2500
+    hidden, teacher, weight, _ = _soft_target_inputs(case, dtype, vocab)
+    student = hidden.reshape(batch, seq, -1).requires_grad_(True)
+    teacher = teacher.reshape(batch, seq, -1)
+    weight = weight.requires_grad_(True)
+    if mask_kind == "partial":
+        generator = torch.Generator(device=device).manual_seed(1)
+        mask = (torch.rand(batch, seq, device=device, generator=generator) > 0.3).float()
+        norm, denom = None, float(mask.sum())
+    else:
+        mask = torch.zeros(batch, seq, device=device)
+        norm = torch.tensor(50.0, device=device)
+        denom = 50.0
+
+    loss, entropy = draft_soft_ce_fused(student, teacher, weight, mask, norm, block_sparse=block_sparse)
+    loss.backward()
+    assert weight.grad is None and not entropy.requires_grad
+    assert torch.isfinite(loss) and torch.isfinite(entropy) and torch.isfinite(student.grad).all()
+    assert torch.count_nonzero(student.grad[mask == 0]) == 0
+
+    ref_student = student.detach().double().requires_grad_(True)
+    w = weight.detach().double()
+    teacher_logits = teacher.double() @ w.t()
+    ref_loss = draft_soft_ce(ref_student @ w.t(), teacher_logits, mask, norm)
+    ref_loss.backward()
+    tol = _tol_for_dtype(dtype)
+    torch.testing.assert_close(loss.double(), ref_loss, **tol)
+    torch.testing.assert_close(entropy.double(), draft_teacher_entropy(teacher_logits, mask, norm).double(), **tol)
+    # Per token: scale the mean's 1 / count out, so the tolerance is not looser than the gradient itself.
+    torch.testing.assert_close(student.grad.double() * denom, ref_student.grad * denom, **tol)
+    if mask_kind == "all_masked":
+        assert float(loss) == 0.0 and float(entropy) == 0.0
+    if case == "student_is_teacher":
+        zero_tol = 1e-5 if dtype == torch.float32 else 1e-3
+        assert abs(float(loss - entropy)) < zero_tol
+        assert float(student.grad.abs().max()) * denom < zero_tol
+
+
+def test_soft_target_teacher_gets_no_gradient() -> None:
+    """The teacher's hidden states are a constant of the op, which detaches them: even when they require a gradient
+    they get none, while the student and the weight (the op's own inputs) do. ``draft_soft_ce_fused`` refuses an
+    attached teacher outright."""
+    from skyrl.backends.skyrl_train.mtp.soft_ce import draft_soft_ce_fused
+
+    hidden, teacher, weight, _ = _soft_target_inputs("random", torch.float32, 2500)
+    student = hidden.reshape(2, 67, -1).requires_grad_(True)
+    teacher = teacher.reshape(2, 67, -1).requires_grad_(True)
+    weight = weight.requires_grad_(True)
+    expected_log_q, _ = FusedLinearLogprobTriton.apply(student, weight, teacher, 0, 0, 0, None, False, None, None, True)
+    expected_log_q.sum().backward()
+    assert teacher.grad is None
+    assert student.grad is not None and weight.grad is not None
+    with pytest.raises(AssertionError, match="teacher_logits must be detached"):
+        draft_soft_ce_fused(student, teacher, weight, torch.ones(2, 67, device=student.device))

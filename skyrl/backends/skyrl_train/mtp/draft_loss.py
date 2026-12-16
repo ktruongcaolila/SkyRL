@@ -1,6 +1,6 @@
 # MTP draft-loss helpers: the hard-label loss and its alignment (see ``mtp_action_aligned``), the distribution
-# loss's packed mask, and the per-depth token counts both share. Megatron is imported inside the functions that use
-# it, so CPU CI can import this module without the megatron extra.
+# loss's packed (CP-sharded) mask, and the per-depth token counts both share. Megatron is imported inside the
+# functions that use it, so CPU CI can import this module without the megatron extra.
 
 from __future__ import annotations
 
@@ -96,14 +96,24 @@ def distribution_valid_lengths(segment_lengths: torch.Tensor, depth: int) -> tor
     return (segment_lengths - (depth + 1)).clamp(min=0)
 
 
-def distribution_valid_mask(segment_lengths: torch.Tensor, depth: int, cu_seqlens: torch.Tensor) -> torch.Tensor:
-    """Boolean ``[1, T]`` mask over a packed stream whose segments start at ``cu_seqlens``: the first
-    ``distribution_valid_lengths`` tokens of each segment."""
+def distribution_valid_mask(
+    segment_lengths: torch.Tensor, depth: int, cu_seqlens: torch.Tensor, cp_size: int = 1, cp_rank: int = 0
+) -> torch.Tensor:
+    """Boolean ``[1, T / cp_size]`` mask over this CP rank's shard of a packed stream whose segments start at
+    ``cu_seqlens``: the first ``distribution_valid_lengths`` tokens of each segment, the positions whose teacher
+    (``build_teacher_logits``) is a real token of their segment."""
     cu_seqlens = cu_seqlens.to(torch.long)
     keep = distribution_valid_lengths(segment_lengths.to(cu_seqlens.device), depth)
     pos = torch.arange(int(cu_seqlens[-1]), device=cu_seqlens.device)
     seg = torch.searchsorted(cu_seqlens[1:], pos, right=True)
-    return ((pos - cu_seqlens[seg]) < keep[seg]).unsqueeze(0)
+    mask = (pos - cu_seqlens[seg]) < keep[seg]
+    if cp_size > 1:
+        from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
+            packed_cp_local_values,
+        )
+
+        mask = packed_cp_local_values(mask, cu_seqlens, cp_size, cp_rank)
+    return mask.unsqueeze(0)
 
 
 def mtp_draft_token_counts(
