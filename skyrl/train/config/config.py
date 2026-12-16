@@ -571,7 +571,8 @@ class MTPLossType(StrEnum):
     draft head's next-token prediction; they differ in the target.
 
     ``DISTRIBUTION``: the policy's own detached next-token distribution at each position (soft labels,
-    distillation). Its teacher is the full main logits, so it requires CP=1, PP=1 and no fused LM head.
+    distillation), untempered; ``mtp_kl_loss`` logs its KL part. Its teacher is the full main logits, so it needs
+    ``trainer.fused_lm_head_logprob=false``. It runs with CP (the teacher is rolled across the CP ranks) and PP.
 
     ``HARD_LABEL``: the token the policy actually generated at that position (one hard label per generated token,
     the heads' pretraining objective), a sample from the same sampler that verifies the drafts. It is scored

@@ -227,6 +227,9 @@ def _megatron_mtp_cfg(loss_type, *, cp=1, pp=1, fused_lm_head=False):
         ("hard_label", 1, 1, True),
         ("hard_label", 2, 2, True),
         ("distribution", 1, 1, False),
+        ("distribution", 2, 1, False),
+        ("distribution", 1, 2, False),
+        ("distribution", 2, 2, False),
     ],
 )
 def test_validate_megatron_cfg_accepts_supported_mtp_parallelism(loss_type, cp, pp, fused_lm_head):
@@ -235,17 +238,11 @@ def test_validate_megatron_cfg_accepts_supported_mtp_parallelism(loss_type, cp, 
     validate_megatron_cfg(cfg)
 
 
-@pytest.mark.parametrize(
-    ("cp", "pp", "fused_lm_head", "match"),
-    [
-        (2, 1, False, "context_parallel_size > 1"),
-        (1, 2, False, "pipeline_model_parallel_size > 1"),
-        (1, 1, True, "trainer.fused_lm_head_logprob=true"),
-    ],
-)
-def test_validate_megatron_cfg_refuses_distribution_mtp_with_cp_pp_or_fused_head(cp, pp, fused_lm_head, match):
-    cfg = _megatron_mtp_cfg(MTPLossType.DISTRIBUTION, cp=cp, pp=pp, fused_lm_head=fused_lm_head)
-    with pytest.raises(ValueError, match=f"'distribution' does not support {match}.*loss_type='hard_label'"):
+def test_validate_megatron_cfg_refuses_distribution_mtp_with_the_fused_head():
+    cfg = _megatron_mtp_cfg(MTPLossType.DISTRIBUTION, fused_lm_head=True)
+    with pytest.raises(
+        ValueError, match="'distribution' does not support trainer.fused_lm_head_logprob=true.*loss_type='hard_label'"
+    ):
         validate_megatron_cfg(cfg)
 
 

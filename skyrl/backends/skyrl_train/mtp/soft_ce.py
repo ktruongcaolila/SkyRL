@@ -22,15 +22,31 @@ def _assert_teacher_detached(teacher_logits: torch.Tensor) -> None:
 def build_teacher_logits(
     main_logits: torch.Tensor,
     mtp_layer_number: int = 0,
+    packed_seq_params=None,
+    cp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> torch.Tensor:
     """Build the soft-distillation teacher for MTP depth ``k`` (0-indexed).
 
     Depth ``k`` predicts ``seq[t+k+2]`` at position ``t``, whose teacher distribution is the policy's
     own distribution at ``t+k+1`` — i.e. ``main_logits`` rolled left by ``k+1`` (detached, so no
     gradient reaches the policy). The wrapped tail positions are invalid; the caller's loss mask zeros
-    them (see ``shift_mask_for_mtp``).
+    them (see ``shift_mask_for_mtp``, or ``distribution_valid_mask`` when packed).
     """
-    return torch.roll(main_logits.detach(), shifts=-(mtp_layer_number + 1), dims=1)
+    shift = mtp_layer_number + 1
+    if cp_group is None or cp_group.size() <= 1:
+        return torch.roll(main_logits.detach(), shifts=-shift, dims=1)
+    from megatron.core.transformer.multi_token_prediction import roll_tensor
+
+    # Under CP each rank holds two zigzag chunks of every packed segment ([1, T / cp, X]), so position t + k + 1 can
+    # sit on another rank. megatron-core's packed roll moves each chunk left by one token and fills the chunk's last
+    # slot with the next chunk's first token, received from the rank that holds it. It shifts by one token only, so
+    # it runs k + 1 times.
+    rolled = main_logits.detach().squeeze(0)
+    for _ in range(shift):
+        rolled, _ = roll_tensor(
+            rolled, shifts=-1, dims=0, cp_group=cp_group, packed_seq_params=packed_seq_params, return_sum=False
+        )
+    return rolled.unsqueeze(0)
 
 
 def shift_mask_for_mtp(
@@ -50,7 +66,8 @@ def shift_mask_for_mtp(
     *within* each segment and zero the trailing ``shift`` positions of every segment instead of only
     the global tail. This masks exactly the positions whose teacher/label roll crosses a boundary,
     so those rolls can stay plain global ``torch.roll`` (their wrong values land only on now-zeroed positions).
-    Mirrors the CP=1 branch of megatron-core's ``_roll_tensor_packed_seq``; CP>1 is rejected upstream for MTP.
+    Mirrors the CP=1 branch of megatron-core's ``_roll_tensor_packed_seq``; packed CP shards use
+    ``draft_loss.distribution_valid_mask`` instead.
     """
     shift = mtp_layer_number + 1
     if cu_seqlens is None:
@@ -161,6 +178,26 @@ def _masked_mean_or_global(per_token_loss, mask, global_normalization_factor):
     if global_normalization_factor is not None:
         return (per_token_loss * mask).sum() / global_normalization_factor.clamp(min=1.0)
     return masked_mean(per_token_loss, mask)
+
+
+@torch.no_grad()
+def rolled_draft_teacher_entropy(
+    token_entropy: torch.Tensor,
+    mask: torch.Tensor,
+    mtp_layer_number: int = 0,
+    packed_seq_params=None,
+    cp_group: Optional[torch.distributed.ProcessGroup] = None,
+    global_normalization_factor: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The masked-mean entropy of MTP depth ``mtp_layer_number``'s teacher, normalized like ``draft_soft_ce``: the
+    soft CE minus it is the KL from the teacher to the draft head (``mtp_kl_loss``). ``token_entropy`` is the policy's
+    per-token entropy (``[batch, seq]``, of ``build_teacher_logits``' ``main_logits``, e.g. ``vocab_parallel_entropy``).
+    A position's entropy depends on its own logits only and the teacher is ``main_logits`` rolled, so the teacher's
+    entropy is ``token_entropy`` rolled the same way (``build_teacher_logits``, across the CP ranks too): one
+    full-vocab pass serves every depth. The positions the roll wraps or fills differ, but ``mask`` drops those, as it
+    does for the loss."""
+    rolled = build_teacher_logits(token_entropy.unsqueeze(-1), mtp_layer_number, packed_seq_params, cp_group)
+    return _masked_mean_or_global(rolled.squeeze(-1), mask, global_normalization_factor)
 
 
 def _chunked_masked_loss(per_token_fn, sliceable_args, mask, chunk_size, global_normalization_factor):

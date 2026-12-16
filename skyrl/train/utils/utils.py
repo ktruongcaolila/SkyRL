@@ -293,29 +293,16 @@ def validate_megatron_cfg(cfg: SkyRLTrainConfig):
             cfg.generator.inference_engine.enable_return_routed_experts
         ), "rollout router replay (r3) is only supported when enable_return_routed_experts is True"
 
-    # The MTP draft loss's parallelism limits, per loss type. Read trainer.mtp.loss_type: validate_cfg runs this
-    # before _apply_mtp_config copies it to megatron_config.mtp_loss_type.
+    # The MTP draft loss's limits, per loss type. Read trainer.mtp.loss_type: validate_cfg runs this before
+    # _apply_mtp_config copies it to megatron_config.mtp_loss_type.
     mtp = cfg.trainer.mtp
-    mcfg = policy_cfg.megatron_config
-    if mtp.enabled and mtp.loss_type == MTPLossType.DISTRIBUTION:
-        # It distills the full main logits: its teacher / label rolls are CP-unaware, the MTP block's ids are laid
-        # out per stage, and the fused LM head never builds those logits.
-        if mcfg.context_parallel_size > 1:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support context_parallel_size > 1: its teacher / "
-                "label roll is CP-unaware. Use trainer.mtp.loss_type='hard_label'."
-            )
-        if mcfg.pipeline_model_parallel_size > 1:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support pipeline_model_parallel_size > 1. "
-                "Use trainer.mtp.loss_type='hard_label'."
-            )
-        if cfg.trainer.fused_lm_head_logprob:
-            raise ValueError(
-                "trainer.mtp.loss_type='distribution' does not support trainer.fused_lm_head_logprob=true: the fused "
-                "path skips the output-layer matmul, so there are no main logits to use as the draft teacher. Use "
-                "trainer.mtp.loss_type='hard_label', or disable fused_lm_head_logprob."
-            )
+    if mtp.enabled and mtp.loss_type == MTPLossType.DISTRIBUTION and cfg.trainer.fused_lm_head_logprob:
+        # It distills the full main logits, which the fused LM head never builds.
+        raise ValueError(
+            "trainer.mtp.loss_type='distribution' does not support trainer.fused_lm_head_logprob=true: the fused "
+            "path skips the output-layer matmul, so there are no main logits to use as the draft teacher. Use "
+            "trainer.mtp.loss_type='hard_label', or disable fused_lm_head_logprob."
+        )
 
     worker_configs = [(cfg.trainer.policy, "policy"), (cfg.trainer.ref, "ref")]
     for config, worker_type in worker_configs:
