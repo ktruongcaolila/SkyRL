@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from skyrl.backends.skyrl_train.utils.numerics import (
+    entropy,
     expm1_minus_x,
     log_softmax,
     selected_logprobs,
@@ -42,6 +43,18 @@ def test_log_softmax_single_finite_logit_has_finite_zero_gradient():
     loss.backward()
     assert loss == 0
     assert torch.equal(logits.grad, torch.zeros_like(logits))
+
+
+@pytest.mark.parametrize("logits", [[0.0, -40.0, -40.0], [0.0, 0.0, -40.0], [3.0, 3.0, 3.0, -30.0]])
+def test_entropy_gradient_keeps_small_offset_at_maxima(logits):
+    logits = torch.tensor([logits], requires_grad=True)
+    entropy(logits).sum().backward()
+    # dH/dz = -p * (s - E_p[s]) with s = z - max; accurate in fp64 here, unlike log p + H.
+    shifted = logits.detach().double()
+    shifted -= shifted.amax(-1, keepdim=True)
+    probs = shifted.softmax(-1)
+    expected = -probs * (shifted - (probs * shifted).sum(-1, keepdim=True))
+    torch.testing.assert_close(logits.grad.double(), expected, rtol=2e-6, atol=0)
 
 
 @pytest.mark.parametrize("gap", [1e-4, 1e-7, 1e-10])
@@ -122,6 +135,7 @@ def test_float64_gradcheck():
     teacher = torch.randn_like(logits)
     assert torch.autograd.gradcheck(lambda x: selected_logprobs(x, torch.tensor([0, 3])), logits)
     assert torch.autograd.gradcheck(lambda x: soft_cross_entropy(x, teacher), logits)
+    assert torch.autograd.gradcheck(entropy, logits)
     assert torch.autograd.gradcheck(expm1_minus_x, torch.tensor([1e-6, 0.1], dtype=torch.float64, requires_grad=True))
 
 

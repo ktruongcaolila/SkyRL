@@ -118,22 +118,25 @@ class _Entropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits):
         maximum, index = logits.max(dim=-1, keepdim=True)
-        shifted = logits - maximum.to(torch.promote_types(logits.dtype, torch.float32))
+        maximum = maximum.to(torch.promote_types(logits.dtype, torch.float32))
+        shifted = logits - maximum
         exp = shifted.exp().scatter_(-1, index, 0.0)
-        tail = exp.sum(dim=-1)
-        # H = log Z - sum(e * shifted) / Z with Z = 1 + tail: two non-negative
+        tail = exp.sum(dim=-1, keepdim=True)
+        # H = log Z + E_p[-shifted] with Z = 1 + tail: two non-negative
         # terms; the leading e = 1 has shifted = 0.
-        entropy = torch.log1p(tail) - exp.mul_(shifted).sum(dim=-1) / (1 + tail)
-        ctx.save_for_backward(logits, entropy)
-        return entropy
+        mean_gap = exp.mul_(shifted).sum(dim=-1, keepdim=True).neg_().div_(1 + tail)
+        ctx.save_for_backward(logits, maximum, mean_gap, tail)
+        return (torch.log1p(tail) + mean_gap).squeeze(-1)
 
     @staticmethod
     def backward(ctx, grad_output):
-        logits, entropy = ctx.saved_tensors
-        # Recompute rather than save vocabulary-sized buffers: dH/dz = -p * (log p + H).
-        log_probs = _log_softmax(logits, None)
-        probs = log_probs.exp()
-        grad = log_probs.add_(entropy.unsqueeze(-1)).mul_(probs).mul_(grad_output.unsqueeze(-1).neg())
+        logits, maximum, mean_gap, tail = ctx.saved_tensors
+        # dH/dz = -p * (shifted + E_p[-shifted]): the saved gap is not lost at maxima
+        # (including ties), where log p + H would cancel.
+        shifted = logits - maximum
+        exp = shifted.exp()
+        scale = grad_output.unsqueeze(-1).to(tail.dtype).div(1 + tail).neg_()
+        grad = shifted.add_(mean_gap).mul_(exp).mul_(scale)
         return grad.to(logits.dtype)
 
 
