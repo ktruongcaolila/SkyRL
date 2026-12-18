@@ -150,25 +150,21 @@ were measured that way.
   no `NotImplementedError` for MoE. Check that it honors `mlp_chunks_for_training` before switching.
   - Status at megatron-core `73c11cf6`: upstream's layer accepts MoE (it only rejects MoE CUDA-graph
     scopes), builds a `HyperConnectionModule` that has (a), and allows full recompute with mHC. It
-    still chunks the MLP in training only. Not switched yet, because the switch changes two things
-    that the roundtrip rows do not measure: eval forwards lose the chunking unless a subclass
-    overrides `_run_mlp`, and full recompute stops being downgraded to selective (see the worker
-    block below), which changes activation memory at long context. Measure both at the recipes'
-    scale (B200, 32k+ tokens per rank) when switching.
+    still chunks the MLP in training only. Not switched yet, because eval forwards would lose the
+    chunking unless a subclass overrides `_run_mlp`, which the roundtrip rows do not measure. Measure
+    it at the recipes' scale (B200, 32k+ tokens per rank) when switching.
+- **Full recompute:** this layer runs under megatron-core's whole-layer checkpointing
+  (`recompute_granularity="full"`), which megatron-core accepts with mHC since `73c11cf6`. SkyRL used
+  to downgrade full recompute to selective for mHC models; that block in `init_configs` is gone.
+  `gpu_ci/patches/megatron/mcore_ext/test_mhc_full_recompute.py` checks that this layer's gradients
+  under full recompute match no recompute, with and without routing replay.
 - **Remove:**
   - `glm5_next/layer_specs.py`: build the specs on megatron-core's layer.
-  - `workers/megatron/megatron_worker.py`: the `enable_mhc_connections` block in `init_configs`
-    downgrades `recompute_granularity="full"` to selective and drops `'mhc'`. It exists because
-    megatron-core rejects mHC under full recompute, and our layer doesn't implement the mHC
-    recompute managers that megatron-core's suggested alternative (`'mhc'` in
-    `recompute_modules`) needs. With upstream's layer, keep a downgrade from full to selective
-    **with** `'mhc'` in `recompute_modules`, or delete the block entirely if upstream now allows
-    full recompute with mHC. SkyRL's default config is full recompute, and the GLM roundtrip
-    tests run on defaults.
   - Delete `mcore_ext/mhc_transformer_layer.py`.
 - **Verify:** `gpu_ci/patches/megatron/mcore_ext/test_modules_vs_hf.py::test_hyper_connection_matches_hf`,
-  `patches/megatron/mcore_ext/test_run_mlp.py`; the GLM roundtrip rows.
-  These run with the default full recompute, so they exercise the worker block above.
+  `gpu_ci/patches/megatron/mcore_ext/test_mhc_full_recompute.py`,
+  `patches/megatron/mcore_ext/test_run_mlp.py`; the GLM roundtrip rows, which run with SkyRL's default
+  full recompute.
 
 ### NVIDIA/Megatron-LM#7522: k-pool DSA indexer (landed)
 
