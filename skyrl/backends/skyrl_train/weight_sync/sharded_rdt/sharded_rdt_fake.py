@@ -253,6 +253,20 @@ class FakeRDTTensor(torch.Tensor):
         """Append the op and return a child, or a tuple of children for
         multi-return ops. Each child's geometry comes from running the op on a
         meta tensor."""
+        if op_name == "__getitem__":
+            (index,) = args
+            if any(isinstance(i, list) for i in (index if isinstance(index, tuple) else (index,))):
+                raise _UnsupportedFakeOp(
+                    f"FakeRDTTensor: list index {index!r} on fake {self_._name!r} "
+                    f"(chain={self_._ops}). A list index is advanced indexing, a gather "
+                    "that copies, not a view; the sharded RDT backend replays only views."
+                )
+        else:
+            # The other ops read a list as a shape or dims, exactly as a tuple (KDA's A_log loader calls
+            # view([..])); record it as one so the chain stays a hashable FetchKey.
+            args = tuple(tuple(a) if isinstance(a, list) else a for a in args)
+            kwargs = {k: tuple(v) if isinstance(v, list) else v for k, v in kwargs.items()}
+
         meta = self_._meta()
         with torch._C.DisableTorchFunctionSubclass():
             meta_result = func(meta, *args, **kwargs)
