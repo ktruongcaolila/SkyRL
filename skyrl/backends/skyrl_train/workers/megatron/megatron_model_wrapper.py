@@ -125,8 +125,6 @@ class MegatronModelWrapper:
         self._fused_lm_head = self.cfg.fused_lm_head_logprob
         self._fused_lm_head_backend = self.cfg.fused_lm_head_logprob_backend
         self._fused_lm_head_block_sparse = self._fused_lm_head_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
-        if self._fused_lm_head_block_sparse and self.cfg.algorithm.enable_sample_support_replay:
-            raise ValueError("The triton_block_sparse fused LM-head backend does not support sample-support replay")
         # Pending grad-sync request recorded by `_defer_finalize_model_grads`, replayed
         # by `run_pending_grad_sync`. See those methods for why the sync is deferred.
         self._pending_grad_sync: Optional[dict] = None
@@ -315,7 +313,8 @@ class MegatronModelWrapper:
         return MicrobatchFeatures(
             packed=self.remove_microbatch_padding,
             sample_support=self.cfg.algorithm.enable_sample_support_replay,
-            block_sparse=block_sparse,
+            # Recorded sample support already supplies the sparsity, so no row mask or spans are built.
+            block_sparse=block_sparse and not self.cfg.algorithm.enable_sample_support_replay,
             mtp=mtp,
             mtp_hard_label=mtp_hard_label,
             fp8_enabled=self.fp8_enabled,
@@ -378,6 +377,7 @@ class MegatronModelWrapper:
                     chunk_size=self.cfg.logprobs_chunk_size,
                     compute_entropy=False,
                     entropy_requires_grad=False,
+                    fused_backend=self._fused_lm_head_backend,
                 ).logprobs
             elif fused_lm_head and loss_inputs.packed_targets is not None:
                 token_logprobs = from_parallel_hidden_to_logprobs_packed_sequences(
@@ -697,6 +697,7 @@ class MegatronModelWrapper:
                     compute_entropy=compute_support_entropy,
                     entropy_requires_grad=compute_support_entropy and loss_config.use_entropy_loss,
                     centering_weight=centering_weight,
+                    fused_backend=self._fused_lm_head_backend,
                 )
                 token_logprobs = support_scores.logprobs
                 support_entropy = support_scores.entropy
