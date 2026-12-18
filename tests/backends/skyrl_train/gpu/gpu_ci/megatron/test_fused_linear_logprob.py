@@ -127,7 +127,7 @@ def _reference_fb(hidden, weight, target, vstart, vend, tp_group, chunk_size):
 def _assert_equivalent(hidden, weight, target, vstart, vend, tp_group, chunk_size):
     out_f, gh_f, gw_f = _fused_fb(hidden, weight, target, vstart, vend, tp_group, chunk_size)
     out_r, gh_r, gw_r = _reference_fb(hidden, weight, target, vstart, vend, tp_group, chunk_size)
-    assert out_f.dtype == torch.float32
+    assert out_f.dtype == torch.float64
     torch.testing.assert_close(out_f, out_r, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(gh_f, gh_r, atol=2e-3, rtol=2e-3)
     # grad_weight accumulates over all B*S tokens; the fused op sums in fp32 in a
@@ -202,7 +202,7 @@ def test_fused_forward_matches_liger_flce(tp_group):
     flce = liger.LigerFusedLinearCrossEntropyFunction.apply
     ce = flce(hidden.reshape(B * S, H), weight, target.reshape(B * S), None, None, -100, 0.0, 0.0, "none")
     ce = ce[0] if isinstance(ce, tuple) else ce
-    torch.testing.assert_close(out_f.reshape(-1), (-ce).float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_f.reshape(-1).float(), (-ce).float(), atol=1e-2, rtol=1e-2)
 
 
 def test_fused_reuses_projection_for_no_grad_entropy(tp_group):
@@ -236,7 +236,7 @@ def test_fused_entropy_loss_matches_materialized_logits(tp_group):
 
     actual = _fused_entropy_loss_fb(hidden, weight, target, 0, V, tp_group, 7)
     expected = _materialized_entropy_loss_fb(hidden, weight, target)
-    torch.testing.assert_close(actual[0], expected[0], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(actual[0].float(), expected[0], atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(actual[1], expected[1], atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(actual[2], expected[2], atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(actual[3].float(), expected[3].float(), atol=4e-2, rtol=4e-2)
@@ -384,7 +384,7 @@ def _distributed_main():
         )
         full_weight = w_full.to(dev, weight.dtype)
         out_er, entropy_er, gh_er, gw_er = _materialized_entropy_loss_fb(hidden, full_weight, target)
-        torch.testing.assert_close(out_el, out_er, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(out_el.float(), out_er, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(entropy_el, entropy_er, atol=1e-4, rtol=1e-4)
         # The fused op leaves grad_hidden's TP all-reduce to the caller.
         gh_el = gh_el.float()
@@ -501,7 +501,7 @@ def _distributed_packed_cp_entropy_main():
         expected_entropy = (
             reference_entropy if not block_sparse else reference_entropy.masked_fill(~device_loss_mask, 0.0)
         )
-        torch.testing.assert_close(logprobs, expected_logprobs, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(logprobs.float(), expected_logprobs, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(entropy, expected_entropy, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(hidden.grad, expected_hidden_grad, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(weight.grad, expected_weight_grad, atol=2e-2, rtol=2e-2)

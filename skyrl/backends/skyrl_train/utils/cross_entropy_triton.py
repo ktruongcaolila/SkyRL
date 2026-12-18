@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from skyrl.backends.skyrl_train.utils.numerics import IGNORE_INDEX
+from skyrl.backends.skyrl_train.utils.numerics import IGNORE_INDEX, LOGPROB_DTYPE
 
 BLOCK = 4096
 NUM_WARPS = 8
@@ -33,10 +33,13 @@ def _forward(logits, labels, output, normalizers, stride_row, vocab, IGNORE: tl.
         exps = tl.where(ids != target, tl.exp(values - shift), 0.0)
         tail = tail * tl.exp(maximum - shift) + tl.sum(exps, 0)
         maximum = new_maximum
-    shifted_target = tl.load(row_logits + target).to(tl.float32) - maximum
+    target_logit = tl.load(row_logits + target)
+    shifted_target = target_logit.to(tl.float32) - maximum
     denominator = tail + tl.exp(shifted_target)
     log_denominator = tl.where(shifted_target == 0, libdevice.log1p(tail), tl.log(denominator))
-    tl.store(output + row, shifted_target - log_denominator)
+    # Finish in fp64 so the KL log-ratio is not rounded at |log p| (numerics.selected_log_softmax).
+    log_prob = target_logit.to(tl.float64) - maximum.to(tl.float64) - log_denominator.to(tl.float64)
+    tl.store(output + row, log_prob)
     tl.store(normalizers + row * 2, maximum)
     tl.store(normalizers + row * 2 + 1, denominator)
 
@@ -66,9 +69,10 @@ def _backward(
             tl.store(row_grad + ids, 0.0, ids < vocab)
         return
     maximum = tl.load(normalizers + row * 2)
-    scale = tl.load(upstream + row * stride_upstream)
+    # The fp64 log-prob and its upstream gradient are per-row scalars; the vocabulary tile stays fp32.
+    scale = tl.load(upstream + row * stride_upstream).to(tl.float32)
     neg_scale_over_denominator = -scale / tl.load(normalizers + row * 2 + 1)
-    target_grad = -libdevice.expm1(tl.load(logprobs + row)) * scale
+    target_grad = -libdevice.expm1(tl.load(logprobs + row).to(tl.float32)) * scale
     for start in range(0, vocab, BLOCK):
         ids = start + columns
         values = tl.load(row_logits + ids, ids < vocab, other=-float("inf")).to(tl.float32)
@@ -83,7 +87,7 @@ class _Logprobs(torch.autograd.Function):
             raise ValueError("Expected 2D logits and one label per row")
         logits = logits.contiguous()
         labels = labels.contiguous()
-        output = torch.empty(labels.shape, device=logits.device, dtype=torch.float32)
+        output = torch.empty(labels.shape, device=logits.device, dtype=LOGPROB_DTYPE)
         normalizers = torch.empty((labels.numel(), 2), device=logits.device, dtype=torch.float32)
         _forward[(labels.numel(),)](
             logits,
@@ -126,5 +130,5 @@ class _Logprobs(torch.autograd.Function):
 
 
 def logprobs_from_logits(logits: torch.Tensor, labels: torch.Tensor, inplace_backward: bool = True) -> torch.Tensor:
-    """Selected log probabilities for 2D CUDA logits, with zero output and gradient for ignored rows."""
+    """Selected fp64 log probabilities for 2D CUDA logits, with zero output and gradient for ignored rows."""
     return _Logprobs.apply(logits, labels, inplace_backward)

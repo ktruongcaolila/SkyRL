@@ -443,8 +443,8 @@ def test_fused_triton_matches_stock_logits_path(dtype_str, world_size, chunk_siz
     results = _run(world_size, chunk_size, with_oov, dtype_str)
     assert len(results) == world_size
     for rank, r in results.items():
-        # The adapter forces fp32 log-probs regardless of input dtype (matches the pure-torch contract).
-        assert r["lp_dtype"] == "torch.float32", r
+        # The adapter forces fp64 log-probs regardless of input dtype (matches the pure-torch contract).
+        assert r["lp_dtype"] == "torch.float64", r
         assert r["fwd_ok"], f"forward mismatch rank={rank}: {r}"
         assert r["gh_ok"], f"grad-hidden mismatch rank={rank}: {r}"
         assert r["gw_ok"], f"grad-weight mismatch rank={rank}: {r}"
@@ -525,7 +525,7 @@ def test_adapter_reuses_projection_for_no_grad_entropy(with_active_mask) -> None
     assert not entropy.requires_grad
     # Entropy specialization may change fp32 reduction order by one rounding step.
     torch.testing.assert_close(logprobs, baseline_logprobs, atol=2e-6, rtol=2e-6)
-    torch.testing.assert_close(logprobs, expected_logprobs, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(logprobs.float(), expected_logprobs, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(entropy, expected_entropy, atol=2e-2, rtol=2e-2)
     (-logprobs.sum()).backward()
     torch.testing.assert_close(leaf_hidden.grad, baseline_hidden.grad, atol=0, rtol=0)
@@ -586,7 +586,7 @@ def test_adapter_entropy_loss_gradients_match_materialized_reference(with_active
     ((reference_selected * logprob_seed).sum() + (reference_entropy * entropy_seed).sum()).backward()
 
     assert entropy.requires_grad
-    torch.testing.assert_close(logprobs, reference_selected, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(logprobs.float(), reference_selected, atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(entropy, reference_entropy, atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(leaf_hidden.grad, reference_hidden.grad, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(leaf_weight.grad, reference_weight.grad, atol=3e-3, rtol=3e-3)
