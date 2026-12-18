@@ -397,6 +397,7 @@ class MegatronModelWrapper:
                     temperature=temperature,
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
+                    active_mask=loss_inputs.active_mask,
                     targets_rolled=True,
                 )
             elif fused_lm_head:
@@ -413,6 +414,7 @@ class MegatronModelWrapper:
                     temperature=temperature,
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
+                    active_mask=loss_inputs.active_mask,
                 )
             elif loss_inputs.packed_targets is not None:
                 token_logprobs = from_parallel_logits_to_logprobs_packed_sequences(
@@ -446,7 +448,10 @@ class MegatronModelWrapper:
         def forward_step(batch_iter, model):
             # Microbatches are held on the host; derive this rank's share there and upload it
             # in one copy just before its forward step.
-            microbatch = build_rank_microbatch(next(batch_iter), self._rank_view(model), self._features()).to(
+            features = self._features(
+                block_sparse=self._fused_lm_head_block_sparse and self.cfg.fused_lm_head_block_sparse_forward_only
+            )
+            microbatch = build_rank_microbatch(next(batch_iter), self._rank_view(model), features).to(
                 torch.cuda.current_device()
             )
             model_inputs = microbatch.model_inputs
@@ -714,6 +719,7 @@ class MegatronModelWrapper:
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
                     active_mask=sparse_active_mask,
+                    active_spans=loss_inputs.active_spans,
                     return_entropy=compute_fused_entropy,
                     entropy_requires_grad=compute_fused_entropy and loss_config.use_entropy_loss,
                     targets_rolled=True,
@@ -737,6 +743,7 @@ class MegatronModelWrapper:
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
                     active_mask=sparse_active_mask,
+                    active_spans=loss_inputs.active_spans,
                     return_entropy=compute_fused_entropy,
                     entropy_requires_grad=compute_fused_entropy and loss_config.use_entropy_loss,
                 )
@@ -778,6 +785,7 @@ class MegatronModelWrapper:
                 # Give inactive operands the same finite value so masked rows
                 # cannot create overflow or NaN in those intermediates.
                 inactive = loss_mask <= 0
+                # The sparse scorer already guarantees zero action log-probs.
                 if old_action_log_probs is not None:
                     old_action_log_probs = old_action_log_probs.masked_fill(inactive, 0.0)
                 advantages = advantages.masked_fill(inactive, 0.0)
