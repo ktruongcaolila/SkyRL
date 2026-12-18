@@ -28,6 +28,10 @@
 #   * Keep one maximal exp(0) out of the accumulated tail (ties counted across
 #     splits and TP ranks), center entropy moments on the maximum, and use the
 #     saved target log-prob in backward to avoid cancellation.
+#   * Optional soft target (``SOFT_TARGET``): a second dot with teacher hidden
+#     rows gives E_p[log q] and the teacher's entropy in the same pass, their
+#     stats stacked as extra rows for the unchanged epilogues; backward uses q - p.
+#     Its label and student-entropy work compiles out.
 #
 # Preserve verl's #2656 OOB-vocab masking lines (search ``vocab_bound`` /
 # ``logits_for_lse``); they are required for TP correctness.
@@ -241,7 +245,7 @@ def _backward_autotune_configs():
 
 @triton.autotune(
     configs=_matmul_autotune_configs(_FORWARD_MAINLOOP_CONFIG_SPECS),
-    key=["num_tokens_bucket", "hidden_size", "vocab_size", "HAS_ACTIVE_MASK", "COMPUTE_ENTROPY"],
+    key=["num_tokens_bucket", "hidden_size", "vocab_size", "HAS_ACTIVE_MASK", "COMPUTE_ENTROPY", "SOFT_TARGET"],
     cache_results=True,
 )
 @triton.jit(do_not_specialize=["num_tokens", "num_tokens_bucket", "rank"])
@@ -272,6 +276,7 @@ def efficient_entropy_kernel_general_mainloop(
     global_logprobs_ptr,
     stride_global_logprobs: tl.int64,
     rcp_temperature: tl.float32,
+    teacher_hidden_ptr,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -279,10 +284,19 @@ def efficient_entropy_kernel_general_mainloop(
     USE_TMA: tl.constexpr,
     HAS_ACTIVE_MASK: tl.constexpr,
     COMPUTE_ENTROPY: tl.constexpr,
+    SOFT_TARGET: tl.constexpr,
     # Tests can force IEEE fp32; production uses Triton's fast default precision.
     INPUT_PRECISION: tl.constexpr,
 ):
-    """forward mainloop"""
+    """forward mainloop
+
+    With ``SOFT_TARGET`` the teacher's hidden rows (``hidden``'s layout) go through the same weight tile. Besides
+    the rows above it stores, at rows ``num_tokens + i`` and ``2 * num_tokens + i``, the teacher's max and tail,
+    each with one sum centered on the teacher's max. First the p·t sum (``_p_dot_t_sum``), Σ exp(t - m_t)·(t - m_t),
+    the teacher-weighted sum of the teacher's own logits; then the p·s sum (``_p_dot_s_sum``),
+    Σ exp(t - m_t)·(s - m_t), the teacher-weighted sum of the student's logits. With S_t = Σ exp(t - m_t),
+    p·t = p·t sum / S_t + m_t and p·s = p·s sum / S_t + m_t. The epilogues combine them like any row, giving the
+    teacher's log-normalizer and entropy, and E_p[s] - m_t."""
     pid = tl.program_id(axis=0)
     num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
@@ -317,20 +331,41 @@ def efficient_entropy_kernel_general_mainloop(
             strides=[stride_weight_n, 1],
             block_shape=[BLOCK_SIZE_N, BLOCK_SIZE_K],
         )
+        if SOFT_TARGET:
+            teacher_desc = tl.make_tensor_descriptor(
+                teacher_hidden_ptr,
+                shape=[num_tokens, hidden_size],
+                strides=[stride_hidden_m, 1],
+                block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
+            )
 
     else:
         hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
+        if SOFT_TARGET:
+            teacher_ptrs = teacher_hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
 
-    # load labels for this block
-    labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens, other=0)
+    # A soft target has no label (its sentinel matches no column) and needs only this row's max and normalizer
+    # (m_s, log Z_s): its label gather and log-prob store, and the moment its student row would carry, compile out.
+    if not SOFT_TARGET:
+        # load labels for this block
+        labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens, other=0)
 
     # traverse over N dimension
     # _max = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     _max = tl.full((BLOCK_SIZE_M,), -float("inf"), dtype=tl.float32)
     _accu = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     if COMPUTE_ENTROPY:
+        # A soft target stores 0 here: its student row's moment is unused.
         _entropy_b = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
-    _logprobs = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+    if not SOFT_TARGET:
+        _logprobs = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+    if SOFT_TARGET:
+        _max_t = tl.full((BLOCK_SIZE_M,), -float("inf"), dtype=tl.float32)
+        _accu_t = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+        # The p·t sum, Σ e^(t - m_t)·(t - m_t): p·t = p·t sum / S_t + m_t, with S_t = 1 + _accu_t. Gives H(p).
+        _p_dot_t_sum = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+        # The p·s sum, Σ e^(t - m_t)·(s - m_t): p·s = p·s sum / S_t + m_t. Gives E_p[log q].
+        _p_dot_s_sum = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
 
     # Fully inactive M tiles bypass both projection GEMMs and softmax work.
     if block_active:
@@ -340,6 +375,8 @@ def efficient_entropy_kernel_general_mainloop(
             offs_bn = start_offs_bn + tl.arange(0, BLOCK_SIZE_N)
 
             logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            if SOFT_TARGET:
+                teacher_logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
             if not USE_TMA:
                 # weight_ptrs = weight_ptr + (offs_k[:, None] * stride_weight_k + offs_bn[None, :] * stride_weight_n)
                 weight_ptrs = weight_ptr + (offs_bn[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
@@ -351,6 +388,8 @@ def efficient_entropy_kernel_general_mainloop(
                     start_offs_k = k * BLOCK_SIZE_K
                     _hidden = hidden_desc.load([start_offs_am, start_offs_k])
                     _weight = weight_desc.load([start_offs_bn, start_offs_k])
+                    if SOFT_TARGET:
+                        _teacher = teacher_desc.load([start_offs_am, start_offs_k])
                 else:
                     # load the next block of hidden and weight
                     _hidden = tl.load(
@@ -364,6 +403,13 @@ def efficient_entropy_kernel_general_mainloop(
                         mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn[:, None] < vocab_bound),
                         other=0.0,
                     )
+                    if SOFT_TARGET:
+                        _teacher = tl.load(
+                            teacher_ptrs,
+                            mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                            other=0.0,
+                        )
+                        teacher_ptrs += BLOCK_SIZE_K * stride_hidden_k
 
                     # advance the ptrs to the next K block
                     hidden_ptrs += BLOCK_SIZE_K * stride_hidden_k
@@ -371,10 +417,14 @@ def efficient_entropy_kernel_general_mainloop(
 
                 # GEMM
                 logits = tl.dot(_hidden, _weight.trans(), logits, input_precision=INPUT_PRECISION)
+                if SOFT_TARGET:
+                    teacher_logits = tl.dot(_teacher, _weight.trans(), teacher_logits, input_precision=INPUT_PRECISION)
 
             if not USE_TMA:
                 # reset hidden_ptrs for next iteration
                 hidden_ptrs -= hidden_size * stride_hidden_k
+                if SOFT_TARGET:
+                    teacher_ptrs -= hidden_size * stride_hidden_k
 
             # scale logits by temperature
             logits *= rcp_temperature
@@ -397,33 +447,63 @@ def efficient_entropy_kernel_general_mainloop(
             at_max = shifted_logits == 0.0
             coeff = tl.exp(_max_old - _max)
             if COMPUTE_ENTROPY:
-                old_shift = tl.where(_max_old == -float("inf"), 0.0, _max_old - _max)
-                # Clamping keeps -inf OOB columns at 0 * finite.
-                moment = tl.maximum(shifted_logits, -3.0e38) * exp_logits
-                _entropy_b = coeff * (_entropy_b + old_shift * (1.0 + _accu)) + tl.sum(moment, axis=1)
+                if not SOFT_TARGET:
+                    old_shift = tl.where(_max_old == -float("inf"), 0.0, _max_old - _max)
+                    # Clamping keeps -inf OOB columns at 0 * finite.
+                    moment = tl.maximum(shifted_logits, -3.0e38) * exp_logits
+                    _entropy_b = coeff * (_entropy_b + old_shift * (1.0 + _accu)) + tl.sum(moment, axis=1)
             # exp(0) is exactly 1, so subtracting the indicator drops maximal entries exactly.
             at_max_f = at_max.to(tl.float32)
             num_at_max = tl.sum(at_max_f, axis=1)
             _accu = coeff * _accu + tl.sum(exp_logits - at_max_f, axis=1) + ((num_at_max - 1.0) + coeff)
-            if COMPUTE_ENTROPY:
-                label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
-                _logprobs += tl.sum(tl.where(label_mask, logits, 0.0), axis=1)
-            else:
-                # Without entropy work, skipping label-free tiles is measurably faster;
-                # with it, the branch costs more than the gather.
-                tile_start = start_offs_bn + rank * vocab_size
-                if tl.reduce_or((labels >= tile_start) & (labels < tile_start + BLOCK_SIZE_N), axis=0):
+            if not SOFT_TARGET:
+                if COMPUTE_ENTROPY:
                     label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
                     _logprobs += tl.sum(tl.where(label_mask, logits, 0.0), axis=1)
+                else:
+                    # Without entropy work, skipping label-free tiles is measurably faster;
+                    # with it, the branch costs more than the gather.
+                    tile_start = start_offs_bn + rank * vocab_size
+                    if tl.reduce_or((labels >= tile_start) & (labels < tile_start + BLOCK_SIZE_N), axis=0):
+                        label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+                        _logprobs += tl.sum(tl.where(label_mask, logits, 0.0), axis=1)
+            if SOFT_TARGET:
+                # The same online update for the teacher's logits t, carrying the p·t sum and the p·s sum.
+                teacher_logits *= rcp_temperature
+                teacher_for_lse = tl.where(offs_bn[None, :] < vocab_bound, teacher_logits, float("-inf"))
+                _max_t_old = _max_t
+                _max_t = tl.maximum(_max_t_old, tl.max(teacher_for_lse, axis=1))
+                shifted_t = teacher_for_lse - _max_t[:, None]
+                exp_t = tl.exp(shifted_t)
+                coeff_t = tl.exp(_max_t_old - _max_t)
+                recenter_t = tl.where(_max_t_old == -float("inf"), 0.0, _max_t_old - _max_t) * (1.0 + _accu_t)
+                _p_dot_t_sum = coeff_t * (_p_dot_t_sum + recenter_t) + tl.sum(
+                    tl.maximum(shifted_t, -3.0e38) * exp_t, axis=1
+                )
+                _p_dot_s_sum = coeff_t * (_p_dot_s_sum + recenter_t) + tl.sum(
+                    (logits - _max_t[:, None]) * exp_t, axis=1
+                )
+                at_max_t = (shifted_t == 0.0).to(tl.float32)
+                num_at_max_t = tl.sum(at_max_t, axis=1)
+                _accu_t = coeff_t * _accu_t + tl.sum(exp_t - at_max_t, axis=1) + ((num_at_max_t - 1.0) + coeff_t)
 
     if HAS_ACTIVE_MASK:
         # Partially active tiles still compute every row, so explicitly give
         # inactive rows neutral reduction values before the shared epilogue.
+        # (A 0 max, not -inf: a row -inf in every split would make the
+        # epilogue's exp(max - global_max) NaN.)
         _max = tl.where(row_active, _max, 0.0)
         _accu = tl.where(row_active, _accu, 0.0)
-        if COMPUTE_ENTROPY:
-            _entropy_b = tl.where(row_active, _entropy_b, 0.0)
-        _logprobs = tl.where(row_active, _logprobs, 0.0)
+        if not SOFT_TARGET:
+            if COMPUTE_ENTROPY:
+                _entropy_b = tl.where(row_active, _entropy_b, 0.0)
+            _logprobs = tl.where(row_active, _logprobs, 0.0)
+        if SOFT_TARGET:
+            # The same for the teacher's two rows.
+            _max_t = tl.where(row_active, _max_t, 0.0)
+            _accu_t = tl.where(row_active, _accu_t, 0.0)
+            _p_dot_t_sum = tl.where(row_active, _p_dot_t_sum, 0.0)
+            _p_dot_s_sum = tl.where(row_active, _p_dot_s_sum, 0.0)
 
     # store maximum
     offs_max_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
@@ -437,16 +517,27 @@ def efficient_entropy_kernel_general_mainloop(
     if COMPUTE_ENTROPY:
         entropy_b_ptrs = entropy_b_ptr + offs_max_n * stride_entropy_b_n + offs_max_m * stride_entropy_b_m
         tl.store(entropy_b_ptrs, _entropy_b, mask=(offs_max_m < num_tokens) & (offs_max_n < num_splits))
-    # store logprobs
-    vocab_left_idx = pid_n * vocab_per_split + rank * vocab_size
-    vocab_right_idx = min((pid_n + 1) * vocab_per_split, vocab_size) + rank * vocab_size
-    mask = (labels >= vocab_left_idx) & (labels < vocab_right_idx)
-    mask &= offs_am < num_tokens
-    if HAS_ACTIVE_MASK:
-        mask &= row_active
-    global_logprobs_ptrs = global_logprobs_ptr + offs_am * stride_global_logprobs
-    # tl.atomic_add(global_logprobs_ptrs, _logprobs, mask=mask)
-    tl.store(global_logprobs_ptrs, _logprobs, mask=mask)
+    if SOFT_TARGET:
+        # The teacher's two rows: with the p·t sum at num_tokens + i, with the p·s sum at 2 * num_tokens + i.
+        rows_mask = (offs_max_m < num_tokens) & (offs_max_n < num_splits)
+        for block in tl.static_range(1, 3):
+            rows = offs_max_m + block * num_tokens
+            tl.store(max_ptr + offs_max_n * stride_max_n + rows * stride_max_m, _max_t, mask=rows_mask)
+            tl.store(accu_ptr + offs_max_n * stride_accu_n + rows * stride_accu_m, _accu_t, mask=rows_mask)
+        p_dot_t_ptrs = entropy_b_ptr + offs_max_n * stride_entropy_b_n + (offs_max_m + num_tokens) * stride_entropy_b_m
+        tl.store(p_dot_t_ptrs, _p_dot_t_sum, mask=rows_mask)
+        tl.store(p_dot_t_ptrs + num_tokens * stride_entropy_b_m, _p_dot_s_sum, mask=rows_mask)
+    if not SOFT_TARGET:
+        # store logprobs
+        vocab_left_idx = pid_n * vocab_per_split + rank * vocab_size
+        vocab_right_idx = min((pid_n + 1) * vocab_per_split, vocab_size) + rank * vocab_size
+        mask = (labels >= vocab_left_idx) & (labels < vocab_right_idx)
+        mask &= offs_am < num_tokens
+        if HAS_ACTIVE_MASK:
+            mask &= row_active
+        global_logprobs_ptrs = global_logprobs_ptr + offs_am * stride_global_logprobs
+        # tl.atomic_add(global_logprobs_ptrs, _logprobs, mask=mask)
+        tl.store(global_logprobs_ptrs, _logprobs, mask=mask)
 
 
 @triton.autotune(
@@ -752,11 +843,23 @@ def efficient_entropy_forward(
     dist_process_group: typing.Optional[dist.ProcessGroup] = None,
     active_mask: typing.Optional[torch.Tensor] = None,
     compute_entropy: bool = True,
+    teacher_hidden: typing.Optional[torch.Tensor] = None,
+    max_shard_vocab_size: typing.Optional[int] = None,
 ) -> tuple:
     """Return logprobs, entropy, maximum, log-normalizer, and mean shifted logit.
 
     The log-probs are fp64 (see ``numerics.selected_log_softmax``); the other outputs are fp32.
-    ``compute_entropy=False`` skips the entropy outputs and their work.
+    ``compute_entropy=False`` skips the entropy outputs and their work. A ``dist_process_group`` of
+    one rank runs the single-device path: no collective, the same numbers as ``None``.
+
+    ``teacher_hidden`` (``hidden``'s shape and dtype, through the same ``weight``) is a soft target:
+    ``labels`` must then match no column, and the log-probs are E_p[log q] (p the teacher's softmax, q
+    this one's) and the entropy the teacher's, both 0 on ``active_mask``'s inactive rows. The other
+    outputs keep the epilogues' three rows per token (this one's, then the teacher's two), which
+    backward takes as they are. Under TP its shards may differ in width (unpadded vocab tails), so
+    every rank reduces the widest shard's splits: ``max_shard_vocab_size`` is that static width, the
+    same on every rank (rank 0's, which holds the widest unpadded shard; the padded shard width is an
+    upper bound), so no collective agrees on it.
     """
     assert hidden.is_cuda and weight.is_cuda and labels.is_cuda
     assert weight.device == hidden.device and labels.device == hidden.device
@@ -764,6 +867,11 @@ def efficient_entropy_forward(
     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
 
     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
+    soft_target = teacher_hidden is not None
+    if soft_target:
+        assert teacher_hidden.shape == hidden.shape and teacher_hidden.dtype == hidden.dtype
+        assert teacher_hidden.device == hidden.device and teacher_hidden.is_contiguous()
+        assert compute_entropy
     if active_mask is not None:
         assert active_mask.is_cuda and active_mask.device == hidden.device
         assert _is_integer_or_bool(active_mask)
@@ -773,18 +881,24 @@ def efficient_entropy_forward(
     else:
         active_mask_ptr = labels
         has_active_mask = False
+    # The epilogues mask their rows: a soft target's three per token, so its mask repeats per block.
+    epilogue_active_mask_ptr = active_mask.repeat(3) if soft_target and has_active_mask else active_mask_ptr
 
     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+    # A one-rank group (TP = 1 under Megatron) has nothing to reduce: take the single-device epilogue,
+    # without the TP path's collectives, buffer copies and extra kernels.
+    is_tp = _world_size > 1
 
-    if dist_process_group is not None and not hasattr(efficient_entropy_forward, "_initialized"):
+    if is_tp and not hasattr(efficient_entropy_forward, "_initialized"):
         global _dedicated_stream, _dedicated_events
         _dedicated_stream = get_torch_device().Stream(hidden.device)
         _dedicated_events = [get_torch_device().Event() for _ in range(2)]
         efficient_entropy_forward._initialized = True
 
     num_tokens, hidden_size = hidden.shape
-    num_tokens = labels.shape[0]
+    # The epilogues' rows: a soft target's mainloop stacks the teacher's two rows after the tokens'.
+    num_tokens = labels.shape[0] * (3 if soft_target else 1)
     vocab_size, hidden_size = weight.shape
     assert hidden_size % 128 == 0
 
@@ -794,7 +908,6 @@ def efficient_entropy_forward(
     log_normalizer = torch.empty_like(maximum)
     entropy = torch.empty_like(maximum) if compute_entropy else None
     # TP all-reduces [tail, maximal-unit count, entropy moment] in one call.
-    is_tp = dist_process_group is not None
     reduction_storage = torch.empty(
         (num_tokens * (1 + int(is_tp) + int(compute_entropy)),),
         device=hidden.device,
@@ -814,12 +927,24 @@ def efficient_entropy_forward(
     vocab_per_split = 1024
     assert vocab_per_split % 128 == 0
     num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
+    shard_splits = num_splits
+    if soft_target and is_tp:
+        # A soft target's shards may differ in width (unpadded vocab tails): reduce the widest shard's
+        # splits, those this shard lacks neutral (-inf max, zero sums). That width is a static model
+        # constant the caller passes, so agreeing on it takes no all-reduce or GPU->CPU sync.
+        if max_shard_vocab_size is None or max_shard_vocab_size < vocab_size:
+            raise ValueError(f"a TP soft target needs max_shard_vocab_size >= {vocab_size}, got {max_shard_vocab_size}")
+        num_splits = (max_shard_vocab_size + vocab_per_split - 1) // vocab_per_split
 
     _max = torch.empty((num_tokens, num_splits), device=hidden.device, dtype=torch.float32)
     _accu = torch.empty((num_tokens, num_splits), device=hidden.device, dtype=torch.float32)
     _entropy_b = (
         torch.empty((num_tokens, num_splits), device=hidden.device, dtype=torch.float32) if compute_entropy else _accu
     )
+    if num_splits > shard_splits:
+        _max[:, shard_splits:] = -float("inf")
+        _accu[:, shard_splits:] = 0.0
+        _entropy_b[:, shard_splits:] = 0.0
 
     # Keep raw target logits separate: autotuned epilogues execute repeatedly.
     _logprobs = torch.zeros((num_tokens,), device=hidden.device, dtype=torch.float32)
@@ -829,7 +954,7 @@ def efficient_entropy_forward(
 
     # 1D kernel launch, then split the tile
     def mainloop_grid(meta):
-        return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * num_splits,)
+        return (triton.cdiv(labels.shape[0], meta["BLOCK_SIZE_M"]) * shard_splits,)
 
     efficient_entropy_kernel_general_mainloop[mainloop_grid](
         _rank,
@@ -837,8 +962,8 @@ def efficient_entropy_forward(
         weight,
         labels,
         active_mask_ptr,
-        num_tokens,
-        _autotune_token_bucket(num_tokens),
+        labels.shape[0],
+        _autotune_token_bucket(labels.shape[0]),
         hidden_size,
         vocab_size,
         vocab_per_split,
@@ -858,9 +983,11 @@ def efficient_entropy_forward(
         _logprobs,
         _logprobs.stride(0),
         1.0 / temperature,
+        teacher_hidden if soft_target else hidden,
         USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
         HAS_ACTIVE_MASK=has_active_mask,
         COMPUTE_ENTROPY=compute_entropy,
+        SOFT_TARGET=soft_target,
         INPUT_PRECISION=_dot_input_precision(hidden),
     )
 
@@ -868,7 +995,7 @@ def efficient_entropy_forward(
     def epilogue_grid(meta):
         return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]),)
 
-    if dist_process_group is None:
+    if not is_tp:
         efficient_entropy_triton_kernel_epilogue[epilogue_grid](
             _max,
             _max.stride(0),
@@ -892,7 +1019,7 @@ def efficient_entropy_forward(
             entropy_output.stride(0),
             _logprobs,
             _logprobs.stride(0),
-            active_mask_ptr,
+            epilogue_active_mask_ptr,
             logprobs,
             logprobs.stride(0),
             HAS_ACTIVE_MASK=has_active_mask,
@@ -903,11 +1030,13 @@ def efficient_entropy_forward(
         _max_backup = _max.clone()
         dist.all_reduce(_max, op=dist.ReduceOp.MAX, group=dist_process_group)
 
-        get_torch_device().current_stream().record_event(_dedicated_events[0])
-        with get_torch_device().stream(_dedicated_stream):
-            _dedicated_stream.wait_event(_dedicated_events[0])
-            dist.all_reduce(_logprobs, op=dist.ReduceOp.SUM, group=dist_process_group)
-            _dedicated_stream.record_event(_dedicated_events[1])
+        if not soft_target:
+            # A soft target's target logits are all 0 (no label): nothing to sum.
+            get_torch_device().current_stream().record_event(_dedicated_events[0])
+            with get_torch_device().stream(_dedicated_stream):
+                _dedicated_stream.wait_event(_dedicated_events[0])
+                dist.all_reduce(_logprobs, op=dist.ReduceOp.SUM, group=dist_process_group)
+                _dedicated_stream.record_event(_dedicated_events[1])
 
         efficient_entropy_triton_kernel_epilogue_tp[epilogue_grid](
             num_tokens,
@@ -934,7 +1063,8 @@ def efficient_entropy_forward(
             reduced_entropy_b.stride(0),
             COMPUTE_ENTROPY=compute_entropy,
         )
-        get_torch_device().current_stream().wait_event(_dedicated_events[1])
+        if not soft_target:
+            get_torch_device().current_stream().wait_event(_dedicated_events[1])
 
         dist.all_reduce(reduction_storage, op=dist.ReduceOp.SUM, group=dist_process_group)
 
@@ -942,7 +1072,7 @@ def efficient_entropy_forward(
         efficient_entropy_triton_epilogue_tp_update[epilogue_grid](
             num_tokens,
             _autotune_token_bucket(num_tokens),
-            active_mask_ptr,
+            epilogue_active_mask_ptr,
             _logprobs,
             _logprobs.stride(0),
             maximum,
@@ -963,6 +1093,17 @@ def efficient_entropy_forward(
             COMPUTE_ENTROPY=compute_entropy,
         )
 
+    if soft_target:
+        # E_p[log q] = E_p[s - m_t] + m_t - m_s - log Z_s, finished in fp64 like a token's: the p·s sum's rows
+        # normalize to p·s sum / S_t = E_p[s - m_t].
+        (m_s, m_t, _), (log_z_s, _, _), (_, _, shifted_expected_s) = (
+            t.view(3, -1).to(LOGPROB_DTYPE) for t in (maximum, log_normalizer, entropy_b)
+        )
+        expected_log_q = shifted_expected_s + m_t - m_s - log_z_s
+        if has_active_mask:
+            # The epilogues already zero an inactive row's entropy and E_p[s - m_t]; not its log-normalizer.
+            expected_log_q.masked_fill_(~active_mask.to(torch.bool), 0.0)
+        return (expected_log_q, entropy.view(3, -1)[1], maximum, log_normalizer, entropy_b)
     # The epilogues round z_a - max - log_normalizer to fp32 at |log p|. Finish it in fp64 from the
     # same terms (numerics.selected_log_softmax); ``_logprobs`` holds the TP-summed target logit.
     logprobs = _logprobs.to(LOGPROB_DTYPE).sub_(maximum.to(LOGPROB_DTYPE)).sub_(log_normalizer.to(LOGPROB_DTYPE))
@@ -980,6 +1121,7 @@ def efficient_entropy_forward(
         "vocab_size",
         "HAS_ACTIVE_MASK",
         "COMPUTE_ENTROPY",
+        "SOFT_TARGET",
     ],
     cache_results=True,
 )
@@ -1027,6 +1169,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     stride_d_logits_m: tl.int64,
     stride_d_logits_n: tl.int64,
     rcp_temperature: tl.float32,
+    teacher_hidden_ptr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -1034,6 +1177,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     USE_TMA: tl.constexpr,
     HAS_ACTIVE_MASK: tl.constexpr,
     COMPUTE_ENTROPY: tl.constexpr,
+    SOFT_TARGET: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -1073,17 +1217,30 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
             strides=[stride_weight_n, 1],
             block_shape=[BLOCK_SIZE_N, BLOCK_SIZE_K],
         )
+        if SOFT_TARGET:
+            teacher_desc = tl.make_tensor_descriptor(
+                teacher_hidden_ptr,
+                shape=[num_tokens, hidden_size],
+                strides=[stride_hidden_m, 1],
+                block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
+            )
     else:
         hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
         weight_ptrs = weight_ptr + (offs_bn[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
         vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
+        if SOFT_TARGET:
+            teacher_ptrs = teacher_hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
 
     logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     d_logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    if SOFT_TARGET:
+        teacher_logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     if block_active:
         maximum = tl.load(maximum_ptr + offs_am * stride_maximum, mask=offs_am < num_tokens, other=0.0)
         accu = tl.load(accu_ptr + offs_am * stride_accu, mask=offs_am < num_tokens, other=1e-6)
-        selected_logprobs = tl.load(selected_logprobs_ptr + offs_am, mask=offs_am < num_tokens, other=0.0)
+        if not SOFT_TARGET:
+            # A soft target has no label, so no selected log-prob either.
+            selected_logprobs = tl.load(selected_logprobs_ptr + offs_am, mask=offs_am < num_tokens, other=0.0)
         if COMPUTE_ENTROPY:
             d_entropy = tl.load(
                 d_entropy_ptr + offs_am * stride_d_entropy,
@@ -1102,13 +1259,16 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
                 mask=offs_am < num_tokens,
                 other=0.0,
             )
-        labels = tl.load(labels_ptr + offs_am * stride_labels, mask=offs_am < num_tokens, other=0)
+        if not SOFT_TARGET:
+            labels = tl.load(labels_ptr + offs_am * stride_labels, mask=offs_am < num_tokens, other=0)
 
         for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
             if USE_TMA:
                 start_offs_k = k * BLOCK_SIZE_K
                 _hidden = hidden_desc.load([start_offs_am, start_offs_k])
                 _weight = weight_desc.load([start_offs_bn, start_offs_k])
+                if SOFT_TARGET:
+                    _teacher = teacher_desc.load([start_offs_am, start_offs_k])
             else:
                 _hidden = tl.load(
                     hidden_ptrs,
@@ -1120,20 +1280,42 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
                     mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_bn[:, None] < vocab_right_bound),
                     other=0.0,
                 )
+                if SOFT_TARGET:
+                    _teacher = tl.load(
+                        teacher_ptrs,
+                        mask=(offs_k[None, :] < hidden_size - k * BLOCK_SIZE_K) & (offs_am[:, None] < num_tokens),
+                        other=0.0,
+                    )
+                    teacher_ptrs += BLOCK_SIZE_K * stride_hidden_k
                 hidden_ptrs += BLOCK_SIZE_K * stride_hidden_k
                 weight_ptrs += BLOCK_SIZE_K * stride_weight_k
             logits = tl.dot(_hidden, _weight.T, logits, input_precision=INPUT_PRECISION)
+            if SOFT_TARGET:
+                teacher_logits = tl.dot(_teacher, _weight.T, teacher_logits, input_precision=INPUT_PRECISION)
 
         logits *= rcp_temperature
         log_probability = (logits - maximum[:, None]) - accu[:, None]
-        label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
-        probabilities = tl.exp(tl.where(label_mask, selected_logprobs[:, None], log_probability))
-        d_logits = d_logprobs[:, None] * tl.where(
-            label_mask, libdevice.expm1(selected_logprobs[:, None]), probabilities
-        )
-        if COMPUTE_ENTROPY:
-            shifted_logits = tl.where(label_mask, selected_logprobs[:, None] + accu[:, None], logits - maximum[:, None])
-            d_logits += d_entropy[:, None] * (-probabilities) * (shifted_logits - entropy_b[:, None])
+        if SOFT_TARGET:
+            # No label matches a soft target's sentinel, so d_logits = -grad·(q - p): p from the teacher's
+            # forward rows num_tokens + i. (The host refuses COMPUTE_ENTROPY with it: its entropy is the
+            # teacher's, a constant.)
+            d_logits = d_logprobs[:, None] * tl.exp(log_probability)
+            teacher_rows = offs_am + num_tokens
+            teacher_max = tl.load(maximum_ptr + teacher_rows * stride_maximum, mask=offs_am < num_tokens, other=0.0)
+            teacher_accu = tl.load(accu_ptr + teacher_rows * stride_accu, mask=offs_am < num_tokens, other=0.0)
+            teacher_log_p = (teacher_logits * rcp_temperature - teacher_max[:, None]) - teacher_accu[:, None]
+            d_logits -= d_logprobs[:, None] * tl.exp(teacher_log_p)
+        else:
+            label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
+            probabilities = tl.exp(tl.where(label_mask, selected_logprobs[:, None], log_probability))
+            d_logits = d_logprobs[:, None] * tl.where(
+                label_mask, libdevice.expm1(selected_logprobs[:, None]), probabilities
+            )
+            if COMPUTE_ENTROPY:
+                shifted_logits = tl.where(
+                    label_mask, selected_logprobs[:, None] + accu[:, None], logits - maximum[:, None]
+                )
+                d_logits += d_entropy[:, None] * (-probabilities) * (shifted_logits - entropy_b[:, None])
 
         d_logits *= rcp_temperature
         if HAS_ACTIVE_MASK:
@@ -1168,11 +1350,13 @@ def efficient_entropy_backward(
     narrow_dlogits_tail: bool = True,
     compute_entropy: bool = True,
     compute_weight_grad: bool = True,
+    teacher_hidden: typing.Optional[torch.Tensor] = None,
 ) -> list:
     """Backward host function; returns shard-local ``d_hidden`` without TP all-reduce.
 
     ``compute_weight_grad=False`` (frozen output layer, e.g. LoRA) skips the per-split
-    ``[vocab, H]`` weight-grad GEMM and returns ``None`` for ``d_weight``.
+    ``[vocab, H]`` weight-grad GEMM and returns ``None`` for ``d_weight``. With a soft target's
+    ``teacher_hidden``, ``maximum`` and ``acc`` are the forward's stacked rows.
     """
     assert hidden.is_cuda and weight.is_cuda and labels.is_cuda
     assert weight.device == hidden.device and labels.device == hidden.device
@@ -1216,7 +1400,11 @@ def efficient_entropy_backward(
         torch.zeros_like(hidden, dtype=grad_dtype) if has_active_spans else torch.empty_like(hidden, dtype=grad_dtype)
     )
     d_weight = torch.empty_like(weight, dtype=grad_dtype) if compute_weight_grad else None
-    assert maximum.shape == labels.shape == acc.shape
+    soft_target = teacher_hidden is not None
+    assert not soft_target or (teacher_hidden.shape == hidden.shape and teacher_hidden.is_contiguous())
+    # A soft target's entropy output is the teacher's, which has no gradient.
+    assert not (soft_target and compute_entropy)
+    assert maximum.shape == acc.shape == (num_tokens * (3 if soft_target else 1),)
     assert selected_logprobs.shape == labels.shape and selected_logprobs.is_contiguous()
     # The forward's log-probs are fp64; the kernels read them per row in fp32.
     selected_logprobs = selected_logprobs.to(torch.float32)
@@ -1280,9 +1468,11 @@ def efficient_entropy_backward(
             d_logits.stride(0),
             d_logits.stride(1),
             1.0 / temperature,
+            teacher_hidden if soft_target else hidden,
             USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
             HAS_ACTIVE_MASK=has_active_mask,
             COMPUTE_ENTROPY=compute_entropy,
+            SOFT_TARGET=soft_target,
             INPUT_PRECISION=_dot_input_precision(hidden),
         )
 
@@ -1357,6 +1547,13 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
     restrict the d-hidden projection to active regions. ``compute_entropy`` can
     return the same active rows' entropy without a second LM-head pass;
     ``entropy_requires_grad`` includes its contribution in the fused backward.
+
+    A floating ``target`` is a soft target: a detached teacher's ``[B, S, H]`` hidden
+    states through the same weight (vocab bounds unused). It returns E_p[log q] and
+    the teacher's entropy (``compute_entropy=True``), 0 on inactive rows, which get no
+    gradient, as with a hard label; only ``hidden`` and ``weight`` get gradients.
+    Under TP (a ``tp_group`` of several ranks) it needs ``max_shard_vocab_size``, the
+    widest shard's vocab width (see ``efficient_entropy_forward``).
     """
 
     @staticmethod
@@ -1374,6 +1571,7 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
         active_spans: typing.Optional[tuple[tuple[int, int], ...]] = None,
         compute_entropy: bool = False,
         entropy_requires_grad: bool = False,
+        max_shard_vocab_size: typing.Optional[int] = None,
     ) -> typing.Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         if not hidden.is_cuda:
             raise RuntimeError("Triton fused LM-head projection requires CUDA tensors")
@@ -1405,10 +1603,18 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
         local_vocab = int(weight.shape[0])
         rank = 0 if tp_group is None else dist.get_rank(tp_group)
 
-        # Targets not owned by this shard receive a no-match sentinel.
-        target_mask = (target < vocab_start_index) | (target >= vocab_end_index)
-        labels_verl = (target - vocab_start_index) + rank * local_vocab
-        labels_verl = torch.where(target_mask, _OOV_LABEL_SENTINEL, labels_verl).to(torch.int64).contiguous()
+        soft_target = target.is_floating_point()
+        if soft_target:
+            if target.shape != hidden.shape or entropy_requires_grad or not compute_entropy:
+                raise ValueError("a soft target is [B, S, H] hidden states; it returns the teacher's entropy")
+            labels_verl = torch.full((B, S), _OOV_LABEL_SENTINEL, dtype=torch.int64, device=hidden.device)
+            teacher_2d = target.detach().reshape(B * S, H).to(weight.dtype).contiguous()
+        else:
+            # Targets not owned by this shard receive a no-match sentinel.
+            target_mask = (target < vocab_start_index) | (target >= vocab_end_index)
+            labels_verl = (target - vocab_start_index) + rank * local_vocab
+            labels_verl = torch.where(target_mask, _OOV_LABEL_SENTINEL, labels_verl).to(torch.int64).contiguous()
+            teacher_2d = None
 
         # The kernel needs 2D contiguous operands with matching dtypes; restore
         # the original hidden dtype on the returned grad.
@@ -1425,17 +1631,20 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
             tp_group,
             active_mask_flat,
             compute_entropy=compute_entropy,
+            teacher_hidden=teacher_2d,
+            max_shard_vocab_size=max_shard_vocab_size,
         )
         assert (_entropy_b is not None) == compute_entropy
         log_probs = logprobs_flat.reshape(B, S)
-        # Fully-OOV targets have no label-logit contribution, so verl returns
-        # LSE; match the stock path by forcing those log-probs to 0.
-        owned_here = (~target_mask).to(torch.int32)
-        owned_anywhere = owned_here.clone()
-        if tp_group is not None and dist.get_world_size(tp_group) > 1:
-            dist.all_reduce(owned_anywhere, op=dist.ReduceOp.SUM, group=tp_group)
-        fully_oov = owned_anywhere == 0  # [B, S] bool, identical on all ranks
-        log_probs = log_probs.masked_fill(fully_oov, 0.0)
+        if not soft_target:
+            # Fully-OOV targets have no label-logit contribution, so verl returns
+            # LSE; match the stock path by forcing those log-probs to 0.
+            owned_here = (~target_mask).to(torch.int32)
+            owned_anywhere = owned_here.clone()
+            if tp_group is not None and dist.get_world_size(tp_group) > 1:
+                dist.all_reduce(owned_anywhere, op=dist.ReduceOp.SUM, group=tp_group)
+            fully_oov = owned_anywhere == 0  # [B, S] bool, identical on all ranks
+            log_probs = log_probs.masked_fill(fully_oov, 0.0)
 
         if not inference_only:
             saved_tensors = [
@@ -1452,7 +1661,10 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
             if has_active_mask:
                 assert active_mask_flat is not None
                 saved_tensors.append(active_mask_flat)
+            if soft_target:
+                saved_tensors.append(teacher_2d)
             ctx.save_for_backward(*saved_tensors)
+            ctx.soft_target = soft_target
             ctx.B, ctx.S, ctx.H = B, S, H
             ctx.tp_group = tp_group
             ctx.hidden_dtype = ctx_hidden_dtype
@@ -1483,6 +1695,7 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
         else:
             _entropy_b = None
         active_mask_flat = optional_tensors[optional_idx] if ctx.has_active_mask else None
+        teacher_2d = optional_tensors[-1] if ctx.soft_target else None
         B, S, H = ctx.B, ctx.S, ctx.H
         tp_group = ctx.tp_group
 
@@ -1521,6 +1734,7 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
             compute_entropy=ctx.entropy_requires_grad,
             # A frozen output layer (LoRA) needs no weight gradient.
             compute_weight_grad=ctx.needs_input_grad[1],
+            teacher_hidden=teacher_2d,
         )
 
         # d_hidden is this rank's partial; SP gather backward performs TP reduction.
@@ -1528,5 +1742,5 @@ class FusedLinearLogprobTriton(torch.autograd.Function):
 
         # Optional arguments omitted from ``apply`` do not appear in
         # ``needs_input_grad``; match the exact arity used by the caller.
-        grads = (d_hidden, d_weight, None, None, None, None, None, None, None, None, None, None)
+        grads = (d_hidden, d_weight, None, None, None, None, None, None, None, None, None, None, None)
         return grads[: len(ctx.needs_input_grad)]

@@ -571,7 +571,9 @@ class MTPLossType(StrEnum):
     draft head's next-token prediction; they differ in the target.
 
     ``DISTRIBUTION``: the policy's own detached next-token distribution at each position (soft labels,
-    distillation). Its teacher is the full main logits, so it requires CP=1, PP=1 and no fused LM head.
+    distillation), untempered; ``mtp_kl_loss`` logs its KL part. It runs with CP (the teacher is rolled across the
+    CP ranks), PP and the fused LM head with a Triton backend (whose kernel takes the policy's hidden states as a
+    soft target).
 
     ``HARD_LABEL``: the token the policy actually generated at that position (one hard label per generated token,
     the heads' pretraining objective), a sample from the same sampler that verifies the drafts. It is scored
@@ -591,6 +593,17 @@ class MTPLossType(StrEnum):
 MTP_LOSS_TYPES = tuple(loss_type.value for loss_type in MTPLossType)
 # ``trainer.mtp.depth_attention``: see ``MTPConfig.depth_attention``.
 MTP_DEPTH_ATTENTION = ("first_depth_kv", "unrolled")
+
+
+def require_mtp_for_distribution_loss(field_name: str, loss_type: str, mtp_enabled: bool) -> None:
+    """Reject the distribution draft loss when ``trainer.mtp.enabled`` is false: that loss trains the MTP heads, and
+    with MTP off they are not built. ``field_name`` is the config path ``loss_type`` was read from."""
+    if loss_type == MTPLossType.DISTRIBUTION and not mtp_enabled:
+        raise ValueError(
+            f"{field_name}='distribution' needs trainer.mtp.enabled=true: the distribution draft loss trains the "
+            "MTP heads, which are off. Set trainer.mtp.enabled=true and trainer.mtp.loss_type='distribution', or "
+            f"leave {field_name} at 'hard_label' (the default)."
+        )
 
 
 @dataclass
@@ -860,15 +873,19 @@ class MegatronConfig(BaseConfig):
     mtp_loss_chunk_size: Optional[int] = 1024
     """Sequence-chunk size for the draft loss, to bound peak memory at large vocab (e.g. Qwen3.5's 248K,
     where the full-sequence softmax OOMs). ``"distribution"`` checkpoints each chunk of its full-vocab soft
-    cross-entropy (ignored when ``mtp_loss_topk`` is set); ``"hard_label"`` chunks its log-prob computation.
-    Numerically identical to no chunking. ``None`` disables it."""
+    cross-entropy (ignored when ``mtp_loss_topk`` is set or with the fused LM head, which never builds the
+    logits); ``"hard_label"`` chunks its log-prob computation. Numerically identical to no chunking. ``None``
+    disables it."""
     mtp_loss_topk: Optional[int] = None
     """If set, use a top-k approximation of the soft-CE draft loss: distill only the teacher's top-k
     tokens (renormalized), ``O(seq*k)`` memory instead of ``O(seq*vocab)`` -- fits at large vocab
     without fragmentation. Reconciled across the TP group, so it scales to any parallel size.
-    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``."""
+    ``None`` uses the exact full-vocab loss. Typical: 64-128. Must be ``None`` when ``mtp_loss_type="hard_label"``.
+    Ignored with the fused LM head, whose distribution loss is exact, and with ``trainer.mtp.enabled=false`` (each
+    warns)."""
     mtp_loss_type: str = MTPLossType.HARD_LABEL.value
-    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``."""
+    """Draft loss for the MTP heads, set from ``trainer.mtp.loss_type``; see ``MTPLossType``. ``"distribution"``
+    with ``trainer.mtp.enabled=false`` is rejected by ``validate_cfg``, as it is on ``trainer.mtp.loss_type``."""
     async_dist_ckpt_save: bool = False
     """Write the torch_dist checkpoint from a background process so training resumes
     immediately; the pending write is finalized at the next checkpoint and at shutdown.
@@ -1885,7 +1902,8 @@ class MTPConfig(BaseConfig):
     """Weight ``w`` of the draft loss in ``policy_loss + w * draft_loss``. The draft loss is a token mean over
     the whole mini-batch. See ``MegatronConfig.mtp_loss_weight``."""
     loss_type: str = MTPLossType.HARD_LABEL.value
-    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``."""
+    """Draft loss for the MTP heads: ``"distribution"`` or ``"hard_label"``; see ``MTPLossType``. ``"distribution"``
+    needs ``enabled=True``; with MTP off it is rejected when the config is built and by ``validate_cfg``."""
     lr: Optional[float] = None
     """Peak learning rate of the MTP heads, in their own Megatron optimizer parameter group; ``None`` uses the
     policy's ``optimizer_config.lr``. The group follows the policy's schedule, with ``min_lr`` at the policy's
@@ -1913,6 +1931,7 @@ class MTPConfig(BaseConfig):
             raise ValueError(
                 f"trainer.mtp.lr_warmup_steps must be >= 0 and needs trainer.mtp.lr, got {self.lr_warmup_steps}"
             )
+        require_mtp_for_distribution_loss("trainer.mtp.loss_type", self.loss_type, self.enabled)
 
 
 # ---------------------------------------------------------------------------

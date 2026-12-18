@@ -70,6 +70,17 @@ def _build_active_span_metadata(
     return ActiveSpanMetadata(active_mask=active_mask, active_spans=active_spans)
 
 
+def build_row_active_metadata(row_mask: torch.Tensor) -> ActiveSpanMetadata:
+    """The block-sparse LM head's metadata for a mask already in its rows' layout (``[batch, seq]``, read
+    row-major), like the MTP draft loss's per-depth masks, which are built on the device in the loss: their nonzero
+    rows, and the same coalesced spans the policy's host-side masks get, from one device-to-host copy."""
+    active_mask = (row_mask > 0).contiguous()
+    host_mask = active_mask.cpu()
+    return ActiveSpanMetadata(
+        active_mask=active_mask, active_spans=_build_active_span_metadata(host_mask, host_mask).active_spans
+    )
+
+
 def build_active_mask(loss_mask: torch.Tensor, num_actions: int, sequence_length: int) -> torch.Tensor:
     """Expand an action loss mask into prediction-row coordinates."""
     if loss_mask.dim() != 2 or loss_mask.shape[1] != num_actions:

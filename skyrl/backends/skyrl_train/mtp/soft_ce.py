@@ -10,8 +10,10 @@ import torch
 import torch.distributed
 
 from skyrl.backends.skyrl_train.utils.numerics import (
+    log_softmax,
     soft_cross_entropy,
     soft_cross_entropy_and_grad,
+    vocab_sum,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
 
@@ -25,15 +27,32 @@ def _assert_teacher_detached(teacher_logits: torch.Tensor) -> None:
 def build_teacher_logits(
     main_logits: torch.Tensor,
     mtp_layer_number: int = 0,
+    packed_seq_params=None,
+    cp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> torch.Tensor:
-    """Build the soft-distillation teacher for MTP depth ``k`` (0-indexed).
+    """The distribution draft loss's teacher for MTP depth ``mtp_layer_number`` (0-indexed): the policy's
+    ``main_logits`` (its hidden states under the fused LM head), moved to the student's positions and detached."""
+    # The head at depth d = mtp_layer_number and position t predicts token t + d + 2. The policy predicts that token
+    # at position t + d + 1, so the teacher is the policy's output d + 1 positions on: main_logits rolled left by
+    # d + 1. Depth 0: student at t, teacher at t + 1, both for token t + 2. A row's (packed segment's) last d + 1 real
+    # tokens and its padding have no teacher in it: the roll wraps or reads the next segment there, and the loss mask
+    # drops them (shift_mask_for_mtp, or distribution_valid_mask when packed). The teacher is detached, so this
+    # alignment leaves the policy's loss and gradient unchanged.
+    shift = mtp_layer_number + 1
+    if cp_group is None or cp_group.size() <= 1:
+        return torch.roll(main_logits.detach(), shifts=-shift, dims=1)
+    from megatron.core.transformer.multi_token_prediction import roll_tensor
 
-    Depth ``k`` predicts ``seq[t+k+2]`` at position ``t``, whose teacher distribution is the policy's
-    own distribution at ``t+k+1`` — i.e. ``main_logits`` rolled left by ``k+1`` (detached, so no
-    gradient reaches the policy). The wrapped tail positions are invalid; the caller's loss mask zeros
-    them (see ``shift_mask_for_mtp``).
-    """
-    return torch.roll(main_logits.detach(), shifts=-(mtp_layer_number + 1), dims=1)
+    # Under CP each rank holds two zigzag chunks of every packed segment ([1, T / cp, X]), so position t + d + 1 can
+    # sit on another rank. megatron-core's packed roll moves each chunk left by one token and fills the chunk's last
+    # slot with the next chunk's first token, received from the rank that holds it. It shifts by one token only, so
+    # it runs d + 1 times.
+    rolled = main_logits.detach().squeeze(0)
+    for _ in range(shift):
+        rolled, _ = roll_tensor(
+            rolled, shifts=-1, dims=0, cp_group=cp_group, packed_seq_params=packed_seq_params, return_sum=False
+        )
+    return rolled.unsqueeze(0)
 
 
 def shift_mask_for_mtp(
@@ -42,9 +61,9 @@ def shift_mask_for_mtp(
     """Roll a ``[batch, seq]`` loss mask to align with an MTP teacher/label at depth ``k``.
 
     Supervision at position ``t`` is valid only if both the source ``t`` and the target ``t+shift``
-    are real tokens. Re-ANDing the source mask is what keeps left padding correct: rolling a
-    left-padded mask left would otherwise unmask a pad slot whose de-padded zero-logit (uniform)
-    inflates the loss by up to ``log(V)``.
+    are real tokens (``shift = k + 1``, the teacher's offset; see ``build_teacher_logits``). Re-ANDing
+    the source mask is what keeps left padding correct: rolling a left-padded mask left would otherwise
+    unmask a pad slot whose de-padded zero-logit (uniform) inflates the loss by up to ``log(V)``.
 
     With THD sample packing (``trainer.remove_microbatch_padding=true``) the whole micro-batch is one
     packed row ``[1, T]`` holding many concatenated sub-sequences, so a single ``torch.roll`` would
@@ -53,7 +72,8 @@ def shift_mask_for_mtp(
     *within* each segment and zero the trailing ``shift`` positions of every segment instead of only
     the global tail. This masks exactly the positions whose teacher/label roll crosses a boundary,
     so those rolls can stay plain global ``torch.roll`` (their wrong values land only on now-zeroed positions).
-    Mirrors the CP=1 branch of megatron-core's ``_roll_tensor_packed_seq``; CP>1 is rejected upstream for MTP.
+    Mirrors the CP=1 branch of megatron-core's ``_roll_tensor_packed_seq``; packed CP shards use
+    ``draft_loss.distribution_valid_mask`` instead.
     """
     shift = mtp_layer_number + 1
     if cu_seqlens is None:
@@ -181,6 +201,100 @@ def draft_soft_ce(
     return _masked_mean_or_global(per_token(student_logits, teacher_logits), mask, global_normalization_factor)
 
 
+@torch.no_grad()
+def draft_teacher_entropy(
+    teacher_logits: torch.Tensor,
+    mask: torch.Tensor,
+    global_normalization_factor: Optional[torch.Tensor] = None,
+    vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    chunk_size: Optional[int] = None,
+) -> torch.Tensor:
+    """The teacher's masked-mean entropy, chunked and normalized like ``draft_soft_ce``: the soft CE minus it is the
+    KL from the teacher to the draft head (``mtp_kl_loss``). One full-vocab pass per call: for every depth's rolled
+    teacher, ``rolled_draft_teacher_entropy`` needs one in all."""
+    use_vp = vocab_parallel_group is not None and torch.distributed.get_world_size(vocab_parallel_group) > 1
+    group = vocab_parallel_group if use_vp else None
+    entropy = []
+    for chunk in teacher_logits.split(chunk_size or max(teacher_logits.shape[1], 1), dim=1):
+        log_p = log_softmax(chunk.float(), group)
+        entropy.append(-vocab_sum(log_p.exp() * log_p, group).squeeze(-1))
+    return _masked_mean_or_global(torch.cat(entropy, dim=1), mask, global_normalization_factor)
+
+
+@torch.no_grad()
+def rolled_draft_teacher_entropy(
+    token_entropy: torch.Tensor,
+    mask: torch.Tensor,
+    mtp_layer_number: int = 0,
+    packed_seq_params=None,
+    cp_group: Optional[torch.distributed.ProcessGroup] = None,
+    global_normalization_factor: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``draft_teacher_entropy`` of MTP depth ``mtp_layer_number``'s teacher, from the policy's per-token entropy
+    ``token_entropy`` (``[batch, seq]``: the entropy of ``build_teacher_logits``' ``main_logits``, e.g.
+    ``vocab_parallel_entropy``). A position's entropy depends on its own logits only and the teacher is
+    ``main_logits`` rolled, so the teacher's entropy is ``token_entropy`` rolled the same way (``build_teacher_logits``,
+    across the CP ranks too): one full-vocab pass serves every depth. The positions the roll wraps or fills differ,
+    but ``mask`` drops those, as it does for the loss."""
+    rolled = build_teacher_logits(token_entropy.unsqueeze(-1), mtp_layer_number, packed_seq_params, cp_group)
+    return _masked_mean_or_global(rolled.squeeze(-1), mask, global_normalization_factor)
+
+
+def draft_soft_ce_fused(
+    student_hidden: torch.Tensor,
+    teacher_hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    mask: torch.Tensor,
+    global_normalization_factor: Optional[torch.Tensor] = None,
+    vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    max_shard_vocab_size: Optional[int] = None,
+    block_sparse: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``draft_soft_ce`` and ``draft_teacher_entropy`` of the logits ``hidden @ lm_head_weightᵀ``, from the Triton
+    fused LM-head op with the teacher's hidden states as its soft target, so the logits never exist. The weight is
+    detached: only ``student_hidden`` gets a gradient. ``vocab_parallel_group`` is the TP group; one of a single rank
+    (TP = 1) runs the kernel's single-device path. Under TP, ``max_shard_vocab_size`` is the widest shard's vocab width,
+    the same on every rank (the padded shard width ``lm_head_weight`` is sliced from), so the kernel agrees on its
+    reduction width without a collective.
+
+    ``block_sparse`` (the ``triton_block_sparse`` backend) scores only ``mask``'s nonzero rows, as the policy's LM head
+    does its loss mask's: the kernel skips row tiles with none in forward and in the d-logits pass, and limits the
+    d-hidden GEMMs to their coalesced spans. The other rows contribute 0 to the loss and get no gradient either way;
+    the spans cost one device-to-host copy of ``mask``."""
+    from skyrl.backends.skyrl_train.distributed.megatron.active_spans import (
+        build_row_active_metadata,
+    )
+    from skyrl.backends.skyrl_train.distributed.megatron.fused_linear_logprob_triton import (
+        FusedLinearLogprobTriton,
+    )
+
+    _assert_teacher_detached(teacher_hidden)
+    use_vp = vocab_parallel_group is not None and torch.distributed.get_world_size(vocab_parallel_group) > 1
+    group = vocab_parallel_group if use_vp else None
+    if use_vp and max_shard_vocab_size is None:
+        raise ValueError("draft_soft_ce_fused under TP needs max_shard_vocab_size, the padded vocab shard width")
+    active = build_row_active_metadata(mask) if block_sparse else None
+    expected_log_q, entropy = FusedLinearLogprobTriton.apply(
+        student_hidden,
+        lm_head_weight.detach(),
+        teacher_hidden,
+        0,
+        0,
+        0,
+        group,
+        False,
+        None if active is None else active.active_mask,
+        None if active is None else active.active_spans,
+        True,
+        False,
+        max_shard_vocab_size,
+    )
+    return (
+        _masked_mean_or_global(-expected_log_q, mask, global_normalization_factor),
+        _masked_mean_or_global(entropy, mask, global_normalization_factor),
+    )
+
+
 class _VocabParallelTopkSoftCE(torch.autograd.Function):
     """Top-k approximation of the soft cross-entropy that never materializes a full-vocab softmax.
 
@@ -197,10 +311,10 @@ class _VocabParallelTopkSoftCE(torch.autograd.Function):
     def forward(ctx, student_logits, teacher_logits, k, group, roll_shift):
         k_eff = min(int(k), teacher_logits.shape[-1])
         # Teacher's local top-k (teacher is detached). When roll_shift != 0, teacher_logits is the
-        # UN-rolled policy logits: position t's draft target is the policy distribution at t+roll_shift,
-        # so we top-k the policy logits once (no full-vocab copy) and roll only the small [B, S, k]
-        # result -- avoiding a ~[S, vocab] rolled-teacher copy. The wrapped boundary positions are
-        # zeroed by the caller's shifted loss mask.
+        # UN-rolled policy logits: position t's draft target is the policy distribution at t+roll_shift
+        # (depth + 1; see build_teacher_logits), so we top-k the policy logits once (no full-vocab copy) and
+        # roll only the small [B, S, k] result -- avoiding a ~[S, vocab] rolled-teacher copy. The wrapped
+        # boundary positions are zeroed by the caller's shifted loss mask.
         t_vals, t_idx = teacher_logits.topk(k_eff, dim=-1)
         if roll_shift:
             t_vals = torch.roll(t_vals, shifts=-int(roll_shift), dims=1)
