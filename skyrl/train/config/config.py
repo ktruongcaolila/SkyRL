@@ -1870,12 +1870,20 @@ class MTPConfig(BaseConfig):
     policy's ``optimizer_config.lr``. The group follows the policy's schedule, with ``min_lr`` at the policy's
     ``min_lr / lr`` ratio. At an RL lr such as 1e-6 a pretrained head barely moves (Adam moves each weight by
     about the lr per step), so a head that should track the policy usually needs a larger one."""
+    lr_warmup_steps: int = 0
+    """Linear warmup of the heads' own lr (needs ``lr``) over this many optimizer steps: step ``n`` sets it to
+    ``lr * n / lr_warmup_steps``; afterwards the heads follow the policy's schedule. The policy's own lr is unchanged.
+    ``0`` disables it."""
 
     def __post_init__(self) -> None:
         if self.loss_type not in MTP_LOSS_TYPES:
             raise ValueError(f"trainer.mtp.loss_type must be one of {MTP_LOSS_TYPES}, got {self.loss_type!r}.")
         if self.lr is not None and self.lr <= 0:
             raise ValueError(f"trainer.mtp.lr must be > 0, got {self.lr}")
+        if self.lr_warmup_steps < 0 or (self.lr_warmup_steps and self.lr is None):
+            raise ValueError(
+                f"trainer.mtp.lr_warmup_steps must be >= 0 and needs trainer.mtp.lr, got {self.lr_warmup_steps}"
+            )
 
 
 # ---------------------------------------------------------------------------
